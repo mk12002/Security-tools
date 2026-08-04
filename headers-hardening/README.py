@@ -10,24 +10,24 @@ Security headers are the cheapest defense layer for web applications. A single m
 
 ## What the Tool Does
 Checks 10 security headers with value-quality analysis:
-1. **Content-Security-Policy** — checks for unsafe-inline, unsafe-eval, wildcards
-2. **Strict-Transport-Security** — validates max-age ≥1 year, includeSubDomains
-3. **X-Content-Type-Options** — must be "nosniff"
-4. **X-Frame-Options** — must be DENY or SAMEORIGIN
-5. **Referrer-Policy** — flags leaky values (unsafe-url, origin)
-6. **Permissions-Policy** — restricts camera, mic, geolocation
-7. **Cross-Origin-Opener-Policy** — Spectre isolation
-8. **Cross-Origin-Resource-Policy** — prevents cross-origin resource loading
-9. **Cross-Origin-Embedder-Policy** — requires CORP for embedded resources
-10. **X-XSS-Protection** — deprecated; flags dangerous "1" value
+1. **Content-Security-Policy**  -- checks for unsafe-inline, unsafe-eval, wildcards
+2. **Strict-Transport-Security**  -- validates max-age >=1 year, includeSubDomains
+3. **X-Content-Type-Options**  -- must be "nosniff"
+4. **X-Frame-Options**  -- must be DENY or SAMEORIGIN
+5. **Referrer-Policy**  -- flags leaky values (unsafe-url, origin)
+6. **Permissions-Policy**  -- restricts camera, mic, geolocation
+7. **Cross-Origin-Opener-Policy**  -- Spectre isolation
+8. **Cross-Origin-Resource-Policy**  -- prevents cross-origin resource loading
+9. **Cross-Origin-Embedder-Policy**  -- requires CORP for embedded resources
+10. **X-XSS-Protection**  -- deprecated; flags dangerous "1" value
 
-Plus: information leakage detection (Server, X-Powered-By headers), letter grade A–F.
+Plus: information leakage detection (Server, X-Powered-By headers), letter grade A-F.
 
 ## Detection Logic
 - Fetch response headers from target URL
-- For each header: check presence → if present, validate value quality
+- For each header: check presence -> if present, validate value quality
 - Weak values get half credit; missing gets zero
-- Compute weighted score (0–100) → map to letter grade
+- Compute weighted score (0-100) -> map to letter grade
 - Check for dangerous info-leaking headers that should be removed
 
 ## Example Usage
@@ -47,8 +47,8 @@ python headers_checker.py --url https://example.com --cookie "session=abc" --out
 - Cannot detect header injection vulnerabilities
 
 ## Interview Talking Points
-- "CSP is the most impactful header — it prevents XSS even when input validation fails"
-- "X-XSS-Protection '1' is actually dangerous — it can be exploited to selectively disable scripts"
+- "CSP is the most impactful header  -- it prevents XSS even when input validation fails"
+- "X-XSS-Protection '1' is actually dangerous  -- it can be exploited to selectively disable scripts"
 - "HSTS preload means the browser will NEVER connect via HTTP, even on first visit"
 - "I grade headers because executives need a single score, not a list of technical findings"
 - "COOP/CORP/COEP are the modern cross-origin isolation headers required for SharedArrayBuffer"

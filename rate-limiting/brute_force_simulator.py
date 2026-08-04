@@ -1,8 +1,8 @@
 """
-TOOL 6 — Rate Limit / Brute-Force Simulator
+TOOL 6  -- Rate Limit / Brute-Force Simulator
 ============================================
 A production-quality CLI tool to simulate brute-force login attempts and
-observe rate-limiting behavior. This is a SAFE assessment tool — it detects
+observe rate-limiting behavior. This is a SAFE assessment tool  -- it detects
 defenses, not bypasses them.
 
 How rate limiting works (interview-ready):
@@ -51,7 +51,7 @@ Sample output:
   002  200    138ms  4521b  normal
   003  200    145ms  4521b  normal
   004  200    310ms  4521b  progressive delay (tarpit)
-  005  429     32ms   128b  HTTP 429 — Retry-After: 30s
+  005  429     32ms   128b  HTTP 429  -- Retry-After: 30s
 
   Rate limit first triggered at attempt #4 (progressive delay)
   Strongest defense observed: HTTP 429 at attempt #5
@@ -150,20 +150,20 @@ def _detect_behavior(
     Returns (behavior_label, retry_after_value, login_success).
 
     Detection hierarchy (highest confidence first):
-    1. HTTP 429 — explicit rate limit.
-    2. HTTP 503 — service-level throttling.
-    3. CAPTCHA keywords — challenge injected.
-    4. Lockout keywords — account or IP blocked.
-    5. Progressive delay — response significantly slower than baseline.
-    6. Response size anomaly — body size changed drastically (new page).
-    7. Success detection — login appeared to work.
+    1. HTTP 429  -- explicit rate limit.
+    2. HTTP 503  -- service-level throttling.
+    3. CAPTCHA keywords  -- challenge injected.
+    4. Lockout keywords  -- account or IP blocked.
+    5. Progressive delay  -- response significantly slower than baseline.
+    6. Response size anomaly  -- body size changed drastically (new page).
+    7. Success detection  -- login appeared to work.
     """
     body_lower = body.lower()
     retry_after = headers.get("retry-after", "")
 
     # 1. Explicit rate limit
     if status == 429:
-        ra_msg = f" — Retry-After: {retry_after}" if retry_after else ""
+        ra_msg = f"  -- Retry-After: {retry_after}" if retry_after else ""
         return f"HTTP 429{ra_msg}", retry_after, False
 
     # 2. Service unavailable (sometimes used for throttling)
@@ -178,14 +178,14 @@ def _detect_behavior(
     if any(kw in body_lower for kw in LOCKOUT_KEYWORDS):
         return "LOCKOUT message detected", retry_after, False
 
-    # 5. Progressive delay: >2× baseline + 500ms guards against jitter
+    # 5. Progressive delay: >2* baseline + 500ms guards against jitter
     if baseline_ms > 0 and elapsed_ms > (baseline_ms * 2 + 500):
         return f"progressive delay (tarpit: {elapsed_ms}ms vs baseline {baseline_ms}ms)", retry_after, False
 
-    # 6. Response size anomaly (new page injected — possible soft block)
+    # 6. Response size anomaly (new page injected  -- possible soft block)
     # Why: some apps serve a completely different page when they block you.
     if baseline_size > 0 and abs(body_size - baseline_size) > baseline_size * 0.5 and body_size < baseline_size:
-        # Body shrank significantly — likely a block/error page
+        # Body shrank significantly  -- likely a block/error page
         if not any(kw in body_lower for kw in FAILURE_KEYWORDS):
             return "response size anomaly (possible soft block)", retry_after, False
 
@@ -355,7 +355,7 @@ def print_summary(results: List[AttemptResult]) -> None:
         print("  No rate limiting detected in this run.")
 
     if successes:
-        print(f"\n  ⚠ LOGIN SUCCESS at attempt #{successes[0].number} (password: {_mask(successes[0].password)})")
+        print(f"\n  [!] LOGIN SUCCESS at attempt #{successes[0].number} (password: {_mask(successes[0].password)})")
 
     print(f"\n  Summary: {len(results)} attempts | {len(rate_limits)} rate-limit signals | {len(successes)} successful logins")
 

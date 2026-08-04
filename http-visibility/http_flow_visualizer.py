@@ -1,5 +1,5 @@
 """
-TOOL 7 — HTTP Request Flow Visualizer (Upgraded)
+TOOL 7  -- HTTP Request Flow Visualizer (Upgraded)
 =================================================
 A comprehensive HTTP flow analysis tool that visualizes redirect chains,
 tracks cookie lifecycle, detects security issues in the flow, and provides
@@ -21,12 +21,12 @@ Sample output (abridged):
   Hops: 3
 
   [1] REQUEST  GET http://example.com
-  [1] RESPONSE 301 → https://example.com/
+  [1] RESPONSE 301 -> https://example.com/
       Set-Cookie: tracking=xyz
 
   [2] REQUEST  GET https://example.com/
       Cookie: tracking=xyz
-  [2] RESPONSE 302 → https://example.com/home
+  [2] RESPONSE 302 -> https://example.com/home
       Set-Cookie: session=abc123; Secure; HttpOnly
 
   [3] REQUEST  GET https://example.com/home
@@ -34,7 +34,7 @@ Sample output (abridged):
   [3] RESPONSE 200 OK
 
   Security Findings:
-    [MED] HTTP → HTTPS redirect: initial request was plain HTTP (MITM window)
+    [MED] HTTP -> HTTPS redirect: initial request was plain HTTP (MITM window)
     [LOW] Long redirect chain (3 hops): may indicate misconfiguration
 
 Limitations:
@@ -256,24 +256,24 @@ def analyze_flow(hops: List[Hop]) -> List[FlowFinding]:
         status = hop.response_status
         resp_headers = hop.response_headers
 
-        # HTTP → HTTPS redirect (first hop insecure = MITM window)
+        # HTTP -> HTTPS redirect (first hop insecure = MITM window)
         if hop.index == 1 and url.startswith("http://") and status in (301, 302, 307, 308):
             location = resp_headers.get("Location", "")
             if location.startswith("https://"):
                 findings.append(FlowFinding(
                     severity="MED",
-                    issue="HTTP → HTTPS redirect",
+                    issue="HTTP -> HTTPS redirect",
                     hop=hop.index,
                     evidence="Initial request was plain HTTP; attacker can intercept before redirect",
                 ))
 
-        # HTTPS → HTTP downgrade (dangerous)
+        # HTTPS -> HTTP downgrade (dangerous)
         if url.startswith("https://") and status in (301, 302, 303, 307, 308):
             location = resp_headers.get("Location", "")
             if location.startswith("http://") and not location.startswith("https://"):
                 findings.append(FlowFinding(
                     severity="HIGH",
-                    issue="HTTPS → HTTP downgrade",
+                    issue="HTTPS -> HTTP downgrade",
                     hop=hop.index,
                     evidence=f"Redirect from HTTPS to HTTP ({location[:60]}); cookies exposed to MITM",
                 ))
@@ -289,7 +289,7 @@ def analyze_flow(hops: List[Hop]) -> List[FlowFinding]:
                         severity="LOW",
                         issue="Cross-domain redirect",
                         hop=hop.index,
-                        evidence=f"{src_host} → {dst_host} (verify this is intentional)",
+                        evidence=f"{src_host} -> {dst_host} (verify this is intentional)",
                     ))
 
         # Missing HSTS on HTTPS response
@@ -308,7 +308,7 @@ def analyze_flow(hops: List[Hop]) -> List[FlowFinding]:
             severity="LOW",
             issue="Long redirect chain",
             hop=len(hops),
-            evidence=f"{len(hops)} hops — may indicate misconfiguration or redirect loop",
+            evidence=f"{len(hops)} hops  -- may indicate misconfiguration or redirect loop",
         ))
 
     return findings
@@ -325,7 +325,7 @@ def generate_sample() -> str:
     """
     print("=== Sample URLs for testing HTTP Flow Visualizer ===\n")
     samples = [
-        ("HTTP→HTTPS redirect", "http://github.com"),
+        ("HTTP->HTTPS redirect", "http://github.com"),
         ("OAuth-style multi-hop", "http://google.com"),
         ("Simple 200", "https://example.com"),
     ]
@@ -352,7 +352,7 @@ def print_flow(hops: List[Hop], findings: List[FlowFinding], color: bool) -> Non
         # Response
         status_color = "green" if hop.response_status < 400 else "red"
         location = hop.response_headers.get("Location", "")
-        redirect_info = f" → {location}" if location else ""
+        redirect_info = f" -> {location}" if location else ""
         print(_c(f"[{hop.index}] RESPONSE {hop.response_status} {hop.response_reason}{redirect_info}",
                  status_color, color))
 

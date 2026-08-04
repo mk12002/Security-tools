@@ -36,9 +36,9 @@ Sample output:
     Slowdown factor: ~95,800x slower than SHA-256
 
   Security Explanation:
-    - Fast hashes: 10B SHA-256/sec on RTX 4090 → crack 8-char in seconds
-    - Slow hashes: bcrypt cost=12 → ~100 guesses/sec → years for same password
-    - Rainbow tables: precomputed hash→password maps; unique salts defeat them
+    - Fast hashes: 10B SHA-256/sec on RTX 4090 -> crack 8-char in seconds
+    - Slow hashes: bcrypt cost=12 -> ~100 guesses/sec -> years for same password
+    - Rainbow tables: precomputed hash->password maps; unique salts defeat them
     - Salt demo: SHA-256("pass") vs SHA-256("randomsalt" + "pass") differ completely
     - Best practice: Argon2id > bcrypt > scrypt >> PBKDF2 >> SHA-256/MD5
 
@@ -75,6 +75,7 @@ class StrengthResult:
     score: int
     severity: str              # LOW / MED / HIGH / VERY HIGH
     findings: List[str]
+    suggestions: List[str]     # actionable improvement suggestions
 
 
 @dataclass
@@ -145,7 +146,7 @@ def _has_sequential(password: str, min_run: int = 4) -> bool:
 
 def estimate_entropy(password: str) -> Tuple[float, List[str]]:
     """
-    Estimate entropy using character class pool size × length.
+    Estimate entropy using character class pool size * length.
     Returns (bits, list_of_class_names).
     Why: Entropy determines brute-force difficulty; interviewers expect you
     to know that entropy = log2(pool^length).
@@ -228,9 +229,9 @@ def detect_patterns(password: str) -> List[str]:
 
     # All one class
     if re.fullmatch(r"\d+", password):
-        findings.append("All digits — extremely limited keyspace")
+        findings.append("All digits  -- extremely limited keyspace")
     elif re.fullmatch(r"[a-zA-Z]+", password):
-        findings.append("All letters — no digits or symbols")
+        findings.append("All letters  -- no digits or symbols")
 
     # Repeated chars
     if REPEATED_RE.search(password):
@@ -242,15 +243,66 @@ def detect_patterns(password: str) -> List[str]:
 
     # Trailing digits only (e.g., "password1")
     if re.search(r"^[a-zA-Z]+\d{1,4}$", password):
-        findings.append("Word + trailing digits — trivial dictionary + rule attack")
+        findings.append("Word + trailing digits  -- trivial dictionary + rule attack")
 
     # Short
     if len(password) < 8:
-        findings.append("Very short (<8) — brute-force in seconds")
+        findings.append("Very short (<8)  -- brute-force in seconds")
     elif len(password) < 10:
-        findings.append("Short (<10) — increases brute-force risk")
+        findings.append("Short (<10)  -- increases brute-force risk")
 
     return list(dict.fromkeys(findings))  # deduplicate preserving order
+
+
+def generate_suggestions(password: str, classes: List[str], score: int) -> List[str]:
+    """
+    Generate actionable improvement suggestions based on current password.
+    Why: Generic advice like "use a strong password" is useless. Specific
+    suggestions like "add 4 more characters" are actionable.
+    """
+    suggestions: List[str] = []
+
+    # Length suggestions
+    if len(password) < 8:
+        suggestions.append(f"Add {8 - len(password)} more characters (minimum 8)")
+    elif len(password) < 12:
+        suggestions.append(f"Add {12 - len(password)} more characters (aim for 12+)")
+    elif len(password) < 16:
+        suggestions.append(f"Consider adding {16 - len(password)} more characters for maximum security")
+
+    # Character class suggestions
+    if "upper" not in classes:
+        suggestions.append("Add uppercase letters (A-Z) to increase keyspace")
+    if "lower" not in classes:
+        suggestions.append("Add lowercase letters (a-z) to increase keyspace")
+    if "digit" not in classes:
+        suggestions.append("Add numbers (0-9) to increase keyspace")
+    if "symbol" not in classes:
+        suggestions.append("Add special characters (!@#$%^&*) for maximum entropy")
+
+    # Pattern-specific suggestions
+    lower = password.lower()
+    if lower in COMMON_PASSWORDS:
+        suggestions.append("CRITICAL: This is a known common password  -- change immediately")
+    if re.fullmatch(r"\d+", password):
+        suggestions.append("Mix in letters and symbols  -- all-digit passwords are trivially cracked")
+    if re.search(r"^[a-zA-Z]+\d{1,4}$", password):
+        suggestions.append("Don't just append numbers  -- insert them throughout the password")
+    if SEASON_YEAR_RE.search(lower):
+        suggestions.append("Avoid seasonal words + year patterns (e.g., Summer2024)")
+
+    # Passphrase suggestion for low scores
+    if score < 60:
+        suggestions.append("Consider a passphrase: 4+ random words (e.g., 'correct horse battery staple')")
+
+    # MFA suggestion
+    if score < 80:
+        suggestions.append("Enable MFA (multi-factor authentication) for critical accounts")
+
+    if not suggestions:
+        suggestions.append("Excellent password! Consider enabling MFA for defense-in-depth.")
+
+    return suggestions
 
 
 def score_strength(password: str, bcrypt_cost: int = 12) -> StrengthResult:
@@ -280,8 +332,11 @@ def score_strength(password: str, bcrypt_cost: int = 12) -> StrengthResult:
     # Crack time estimates
     # Why these numbers: RTX 4090 does ~10B SHA-256/sec; bcrypt cost=12 ~ 100/sec
     fast_speed = 10_000_000_000  # 10B/sec (SHA-256 on modern GPU)
-    # bcrypt speed depends on cost: roughly 2^(cost-4) ms per hash → guesses/sec
+    # bcrypt speed depends on cost: roughly 2^(cost-4) ms per hash -> guesses/sec
     slow_speed = 100.0 * (2 ** (12 - bcrypt_cost))  # scale with cost
+
+    # Generate actionable improvement suggestions
+    suggestions = generate_suggestions(password, classes, score)
 
     return StrengthResult(
         length=len(password),
@@ -292,6 +347,7 @@ def score_strength(password: str, bcrypt_cost: int = 12) -> StrengthResult:
         score=score,
         severity=severity,
         findings=findings,
+        suggestions=suggestions,
     )
 
 
@@ -304,21 +360,21 @@ def run_hash_demo(password: str, bcrypt_cost: int) -> HashResult:
     Hash the password with MD5, SHA-256, salted SHA-256, and bcrypt.
     Why: Shows the speed difference and demonstrates salt's effect.
     """
-    # MD5 — broken, but still found in legacy systems
+    # MD5  -- broken, but still found in legacy systems
     start = time.perf_counter()
     md5_hex = hashlib.md5(password.encode()).hexdigest()
     md5_ms = (time.perf_counter() - start) * 1000
 
-    # SHA-256 — fast, not designed for passwords
+    # SHA-256  -- fast, not designed for passwords
     start = time.perf_counter()
     sha_hex = hashlib.sha256(password.encode()).hexdigest()
     sha_ms = (time.perf_counter() - start) * 1000
 
-    # Salted SHA-256 — demonstrates how salt changes output completely
+    # Salted SHA-256  -- demonstrates how salt changes output completely
     salt = os.urandom(16).hex()
     sha_salted = hashlib.sha256((salt + password).encode()).hexdigest()
 
-    # bcrypt — slow by design
+    # bcrypt  -- slow by design
     bcrypt_hash: Optional[str] = None
     bcrypt_ms: Optional[float] = None
     bcrypt_avail = False
@@ -366,12 +422,30 @@ def print_report(strength: StrengthResult, hashes: HashResult) -> None:
     print(f"  Crack Time (SHA-256): {strength.crack_time_fast} (10B guesses/sec GPU)")
     print(f"  Crack Time (bcrypt) : {strength.crack_time_slow} (cost={hashes.bcrypt_cost})")
     print(f"  Strength Score      : {strength.score} / 100 ({strength.severity})")
+
+    # Visual strength meter
+    bar_len = strength.score // 2  # 0-50 chars
+    if strength.score >= 85:
+        bar_char, label = "#", "VERY HIGH"
+    elif strength.score >= 65:
+        bar_char, label = "#", "HIGH"
+    elif strength.score >= 40:
+        bar_char, label = "=", "MEDIUM"
+    else:
+        bar_char, label = "-", "LOW"
+    meter = bar_char * bar_len + "." * (50 - bar_len)
+    print(f"  Strength Meter      : [{meter}] {strength.score}%")
+
     print("  Findings:")
     if strength.findings:
         for f in strength.findings:
             print(f"    - {f}")
     else:
-        print("    - None detected — good entropy and no common patterns")
+        print("    - None detected  -- good entropy and no common patterns")
+
+    print("  Improvement Suggestions:")
+    for s in strength.suggestions:
+        print(f"    -> {s}")
     print()
 
     # --- Hash section ---
@@ -382,7 +456,7 @@ def print_report(strength: StrengthResult, hashes: HashResult) -> None:
     print(f"    (salt={hashes.salt_used})")
 
     if hashes.bcrypt_available:
-        print(f"  bcrypt (slow)      : {hashes.bcrypt_hash} | {hashes.bcrypt_ms:.1f} ms")
+        print(f"  bcrypt (slow)      : {hashes.bcrypt_hash} | {hashes.bcrypt_time_ms:.1f} ms")
         if hashes.slowdown_factor:
             print(f"  Slowdown factor    : ~{hashes.slowdown_factor:,.0f}x slower than SHA-256")
     else:
@@ -402,9 +476,9 @@ def print_report(strength: StrengthResult, hashes: HashResult) -> None:
     print("    - Each +1 cost doubles attacker time")
     print()
     print("  Rainbow tables:")
-    print("    - Precomputed hash→password lookup tables")
+    print("    - Precomputed hash->password lookup tables")
     print("    - Defeated by unique per-user salts (bcrypt includes salt automatically)")
-    print(f"    - Salt demo: SHA-256('pass') ≠ SHA-256('{hashes.salt_used}' + 'pass')")
+    print(f"    - Salt demo: SHA-256('pass') != SHA-256('{hashes.salt_used}' + 'pass')")
     print()
     print("  Best practices:")
     print("    - Use Argon2id (or bcrypt) with cost tuned to ~250ms per hash")

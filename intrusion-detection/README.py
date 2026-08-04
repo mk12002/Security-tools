@@ -10,22 +10,22 @@ Organizations need to detect attacks in progress. A basic IDS scans logs for kno
 
 ## What the Tool Does
 Processes web/server logs through two detection engines:
-1. **Signature engine** — rule-based pattern matching:
+1. **Signature engine**  -- rule-based pattern matching:
    - Brute-force failures (repeated 401/403)
    - Scanning behavior (many unique paths from one IP)
    - Attack payloads in URLs (SQLi, XSS, path traversal, command injection)
    - Known scanner user-agents (nikto, sqlmap, gobuster)
    - Sensitive endpoint probing (/admin, /.git, /.env)
-2. **Anomaly engine** — statistical outlier detection:
+2. **Anomaly engine**  -- statistical outlier detection:
    - Z-score on request volume and path diversity
    - Optional IsolationForest ML model
-3. **Alert generator** — deduplicates, prioritizes, adds MITRE ATT&CK mapping
+3. **Alert generator**  -- deduplicates, prioritizes, adds MITRE ATT&CK mapping
 
 ## Detection Logic
 - Parse logs (CLF, JSON, key-value formats supported)
 - Aggregate per-IP statistics (total, unique paths, error rate, methods)
-- Apply threshold rules → generate signature alerts
-- Compute z-scores or ML outlier scores → generate anomaly alerts
+- Apply threshold rules -> generate signature alerts
+- Compute z-scores or ML outlier scores -> generate anomaly alerts
 - Deduplicate by (category, IP) and sort by severity
 
 ## Example Usage

@@ -1,5 +1,5 @@
 """
-TOOL 3 — JWT Analyzer (Security Review)
+TOOL 3  -- JWT Analyzer (Security Review)
 ========================================
 A production-quality CLI tool for analyzing JSON Web Tokens (JWTs) without
 performing exploitation. Designed for backend security reviewers and SOC analysts.
@@ -8,18 +8,18 @@ JWT structure (interview-ready explanation):
   A JWT is three Base64URL-encoded segments separated by dots:
     <header>.<payload>.<signature>
   - Header:    algorithm (alg), token type (typ), key hints (kid, jku, jwk, x5u)
-  - Payload:   claims — identity (sub, iss, aud), timing (exp, iat, nbf), anti-replay (jti)
+  - Payload:   claims  -- identity (sub, iss, aud), timing (exp, iat, nbf), anti-replay (jti)
   - Signature: HMAC or RSA/EC proof that header+payload have not been tampered with
 
 Common JWT attacks this tool detects:
-  1. alg=none bypass — token is unsigned, server may accept it if alg validation is missing
-  2. HS/RS confusion — server expects RS256 (asymmetric) but attacker switches to HS256
+  1. alg=none bypass  -- token is unsigned, server may accept it if alg validation is missing
+  2. HS/RS confusion  -- server expects RS256 (asymmetric) but attacker switches to HS256
      and signs with the public key as HMAC secret
-  3. jku/jwk/x5u injection — attacker points to their own key server via header fields
-  4. Stripped signature — alg says HS256 but signature segment is empty
-  5. Expired / not-yet-valid tokens — exp/nbf timing issues
-  6. Excessive lifetime — tokens valid for days/weeks increase replay window
-  7. Sensitive data in payload — PII, secrets, or credentials in the unencrypted payload
+  3. jku/jwk/x5u injection  -- attacker points to their own key server via header fields
+  4. Stripped signature  -- alg says HS256 but signature segment is empty
+  5. Expired / not-yet-valid tokens  -- exp/nbf timing issues
+  6. Excessive lifetime  -- tokens valid for days/weeks increase replay window
+  7. Sensitive data in payload  -- PII, secrets, or credentials in the unencrypted payload
 
 Usage examples:
   python jwt_analyzer.py --token eyJhbGciOiJI...
@@ -41,7 +41,7 @@ Sample output:
   iss : https://id.example.com
   sub : user-123
   aud : api
-  exp : 2026-04-29T12:30:00Z (EXPIRED — 2h ago)
+  exp : 2026-04-29T12:30:00Z (EXPIRED  -- 2h ago)
   iat : 2026-04-28T12:30:00Z
   jti : (missing)
 
@@ -51,13 +51,13 @@ Sample output:
 
 ── Findings ──
   [CRITICAL] Token is expired (exp was 2h ago)
-  [WARN]     Symmetric algorithm (HS256) — ensure secret is strong (≥256-bit)
-  [WARN]     Missing claim: jti — no replay protection
+  [WARN]     Symmetric algorithm (HS256)  -- ensure secret is strong (>=256-bit)
+  [WARN]     Missing claim: jti  -- no replay protection
   [WARN]     Sensitive key in payload: "email" may contain PII
   [INFO]     Token lifetime: 24h 0m (consider shorter for high-privilege tokens)
 
 Limitations:
-- No cryptographic verification without a secret/key — structural analysis only.
+- No cryptographic verification without a secret/key  -- structural analysis only.
 - HS/RS confusion is heuristic; actual risk depends on server implementation.
 - PII detection uses keyword matching, not content inspection.
 """
@@ -99,7 +99,7 @@ def _b64url_decode(segment: str) -> bytes:
 def parse_jwt(token: str) -> Tuple[Dict[str, Any], Dict[str, Any], str]:
     """Split and decode a JWT into (header, payload, raw_signature).
 
-    No cryptographic verification — purely structural decoding.
+    No cryptographic verification  -- purely structural decoding.
     Why: We want to inspect tokens the same way an attacker would: decode
     without needing the secret, then assess what's exposed.
     """
@@ -140,9 +140,9 @@ _SENSITIVE_KEYS = {
 
 # Header fields that, if present, allow attacker-controlled key sources
 _DANGEROUS_HEADER_FIELDS = {
-    "jku": "JSON Web Key Set URL — attacker can point to their own key server",
-    "jwk": "Embedded JSON Web Key — attacker can embed their own public key",
-    "x5u": "X.509 URL — attacker can supply their own certificate chain",
+    "jku": "JSON Web Key Set URL  -- attacker can point to their own key server",
+    "jwk": "Embedded JSON Web Key  -- attacker can embed their own public key",
+    "x5u": "X.509 URL  -- attacker can supply their own certificate chain",
 }
 
 
@@ -181,16 +181,16 @@ def analyze_header(header: Dict[str, Any]) -> List[Finding]:
     if alg_upper == "NONE" or alg == "":
         findings.append(Finding(
             "CRITICAL",
-            'alg=none / empty — token is unsigned; server MUST reject these',
+            'alg=none / empty  -- token is unsigned; server MUST reject these',
         ))
 
     # ── Symmetric algorithms (HS*) ──
-    # Why: the signing secret must be kept private and strong (≥256-bit).
+    # Why: the signing secret must be kept private and strong (>=256-bit).
     # If the server also holds an RSA public key, HS/RS confusion is possible.
     elif alg_upper.startswith("HS"):
         findings.append(Finding(
             "WARN",
-            f"Symmetric algorithm ({alg}) — ensure secret is strong (≥256-bit) and never exposed",
+            f"Symmetric algorithm ({alg})  -- ensure secret is strong (>=256-bit) and never exposed",
         ))
         findings.append(Finding(
             "WARN",
@@ -219,7 +219,7 @@ def analyze_payload(payload: Dict[str, Any]) -> List[Finding]:
     # ── Expiration (exp) ──
     exp_val = payload.get("exp")
     if exp_val is None:
-        findings.append(Finding("WARN", "Missing exp claim — token may never expire"))
+        findings.append(Finding("WARN", "Missing exp claim  -- token may never expire"))
     else:
         exp_dt = _format_epoch(exp_val)
         if exp_dt is None:
@@ -248,7 +248,7 @@ def analyze_payload(payload: Dict[str, Any]) -> List[Finding]:
             lifetime_hours = lifetime.total_seconds() / 3600
             msg = f"Token lifetime: {_human_delta(lifetime)}"
             if lifetime_hours > 24:
-                findings.append(Finding("WARN", f"{msg} — excessively long; consider ≤1h for sensitive ops"))
+                findings.append(Finding("WARN", f"{msg}  -- excessively long; consider <=1h for sensitive ops"))
             elif lifetime_hours > 1:
                 findings.append(Finding("INFO", f"{msg} (consider shorter for high-privilege tokens)"))
             else:
@@ -260,11 +260,11 @@ def analyze_payload(payload: Dict[str, Any]) -> List[Finding]:
             reason = {
                 "iss": "no issuer verification possible",
                 "sub": "no subject binding",
-                "aud": "no audience restriction — token accepted anywhere",
+                "aud": "no audience restriction  -- token accepted anywhere",
                 "iat": "no issuance time for freshness checks",
                 "jti": "no replay protection",
             }.get(claim, "")
-            findings.append(Finding("WARN", f"Missing claim: {claim} — {reason}"))
+            findings.append(Finding("WARN", f"Missing claim: {claim}  -- {reason}"))
 
     # ── Sensitive data exposure ──
     # Why: the JWT payload is only Base64URL-encoded, NOT encrypted. Any PII
@@ -292,7 +292,7 @@ def analyze_signature(header: Dict[str, Any], signature: str) -> List[Finding]:
     if not signature and alg_upper != "NONE":
         findings.append(Finding(
             "CRITICAL",
-            f"Signature segment is EMPTY but alg={header.get('alg')} — possible stripped-signature attack",
+            f"Signature segment is EMPTY but alg={header.get('alg')}  -- possible stripped-signature attack",
         ))
 
     return findings
@@ -311,9 +311,9 @@ def _ts_display(payload: Dict[str, Any], key: str, now: dt.datetime) -> str:
         return str(val)
     formatted = d.strftime("%Y-%m-%dT%H:%M:%SZ")
     if key == "exp" and d < now:
-        return f"{formatted}  (EXPIRED — {_human_delta(now - d)} ago)"
+        return f"{formatted}  (EXPIRED  -- {_human_delta(now - d)} ago)"
     if key == "nbf" and d > now:
-        return f"{formatted}  (NOT YET VALID — {_human_delta(d - now)} from now)"
+        return f"{formatted}  (NOT YET VALID  -- {_human_delta(d - now)} from now)"
     return formatted
 
 
@@ -332,7 +332,7 @@ def print_report(
     for k, v in header.items():
         print(f"  {k:10s}: {v}")
 
-    # Payload — standard claims
+    # Payload  -- standard claims
     print("\n── Payload (standard claims) ──")
     for claim in ["iss", "sub", "aud", "exp", "iat", "nbf", "jti"]:
         if claim in ("exp", "iat", "nbf"):
@@ -342,7 +342,7 @@ def print_report(
         else:
             print(f"  {claim:10s}: (missing)")
 
-    # Payload — custom (non-registered) claims
+    # Payload  -- custom (non-registered) claims
     custom = {k: v for k, v in payload.items() if k not in _REGISTERED_CLAIMS}
     if custom:
         print("\n── Payload (custom claims) ──")
@@ -371,7 +371,7 @@ def print_report(
 # Sample token generator
 # ---------------------------------------------------------------------------
 def generate_sample_tokens() -> List[Tuple[str, str]]:
-    """Create sample JWTs for testing. No real signing — signature is dummy.
+    """Create sample JWTs for testing. No real signing  -- signature is dummy.
 
     Returns list of (label, token_string).
     """

@@ -1,5 +1,5 @@
 """
-TOOL 1 — Log Analyzer + Anomaly Detection (Auth Logs)
+TOOL 1  -- Log Analyzer + Anomaly Detection (Auth Logs)
 =========================================================
 A production-quality, interview-ready CLI tool for detecting security anomalies
 in authentication logs (SSH, web auth, or generic format).
@@ -36,15 +36,15 @@ Apr 28 01:12:10 server sshd[1234]: Accepted password for alice from 203.0.113.8 
 Sample output (human readable):
 ------------------------------------------------
 === Log Analysis Summary ===
-  Time span   : 2026-04-28 01:12:01 → 2026-04-28 14:05:10
+  Time span   : 2026-04-28 01:12:01 -> 2026-04-28 14:05:10
   Total events: 8 (6 failures, 2 successes)
   Unique users: 4 | Unique IPs: 4
   Parse rate  : 100.0%
 
-[HIGH] Brute-force (IP): 203.0.113.8 — 2 failures in 5m, then success (possible compromise)
-[HIGH] Correlated anomaly: alice — unusual hour + first-time IP from 203.0.113.8
-[MED]  Password spray: 198.51.100.42 targeted 2 distinct users with ≤2 attempts each in 5m
-[MED]  Username targeted from many IPs: carol — failures from 2 distinct IPs in 10m
+[HIGH] Brute-force (IP): 203.0.113.8  -- 2 failures in 5m, then success (possible compromise)
+[HIGH] Correlated anomaly: alice  -- unusual hour + first-time IP from 203.0.113.8
+[MED]  Password spray: 198.51.100.42 targeted 2 distinct users with <=2 attempts each in 5m
+[MED]  Username targeted from many IPs: carol  -- failures from 2 distinct IPs in 10m
 [MED]  Unusual login hour: bob at 02:00 (baseline 09-18)
 [LOW]  First-time IP: dave from 203.0.113.99 (public)
 [LOW]  ML anomaly: carol from 198.51.100.42 at 2026-04-28T02:05:10 (failure)
@@ -86,7 +86,7 @@ class AuthEvent:
     ip: str
     result: str        # "success" or "failure"
     raw: str
-    ip_type: str = ""  # "private" or "public" — enriched after parsing
+    ip_type: str = ""  # "private" or "public"  -- enriched after parsing
 
 
 # -----------------------------
@@ -164,7 +164,7 @@ def parse_logs(lines: Iterable[str]) -> Tuple[List[AuthEvent], int]:
     """Parse text-based auth logs into structured events.
 
     Returns (events, total_lines_read) so callers can compute a parse-rate
-    metric — important for SOC dashboards to detect log-format drift.
+    metric  -- important for SOC dashboards to detect log-format drift.
 
     Security design: normalization enables deterministic detection without
     overfitting to a single log format.
@@ -283,7 +283,7 @@ def brute_force_detector(
                 findings.append(
                     Finding(
                         sev,
-                        f"Brute-force (IP): {ip} — {count} failures in {time_window_minutes}m"
+                        f"Brute-force (IP): {ip}  -- {count} failures in {time_window_minutes}m"
                         + ("; success after failures (possible compromise)" if success_after else ""),
                         key=f"brute_ip:{ip}",
                         context={"ip": ip},
@@ -309,7 +309,7 @@ def brute_force_detector(
                 findings.append(
                     Finding(
                         "MED",
-                        f"Username targeted from many IPs: {user} — failures from {len(ips)} IPs in {time_window_minutes}m",
+                        f"Username targeted from many IPs: {user}  -- failures from {len(ips)} IPs in {time_window_minutes}m",
                         key=f"brute_user:{user}",
                         context={"user": user},
                     )
@@ -347,7 +347,7 @@ def password_spray_detector(
                 findings.append(
                     Finding(
                         "MED",
-                        f"Password spray: {ip} targeted {len(distinct_users)} users with ≤{max_attempts_per_user} attempts each in {time_window_minutes}m",
+                        f"Password spray: {ip} targeted {len(distinct_users)} users with <={max_attempts_per_user} attempts each in {time_window_minutes}m",
                         key=f"spray:{ip}",
                         context={"ip": ip},
                     )
@@ -465,13 +465,131 @@ def behavioral_anomaly_detector(events: List[AuthEvent]) -> List[Finding]:
                 findings.append(
                     Finding(
                         "HIGH",
-                        f"Correlated anomaly: {ev.username} — unusual hour + first-time IP {ev.ip}",
+                        f"Correlated anomaly: {ev.username}  -- unusual hour + first-time IP {ev.ip}",
                         key=f"corr:{ev.username}:{ev.ip}",
                         context={"user": ev.username, "ip": ev.ip},
                     )
                 )
 
     return findings
+
+
+def ssh_bruteforce_detector(
+    events: List[AuthEvent], fail_threshold: int, time_window_minutes: int
+) -> List[Finding]:
+    """Detect SSH-specific brute-force patterns.
+
+    SSH-specific signals beyond generic brute force:
+    - 'invalid user' failures indicate username enumeration
+    - Rapid port cycling from same IP suggests automated tools
+    - Root login attempts are always suspicious from public IPs
+    - Success after many failures = likely compromised account
+
+    Why separate from generic brute force: SSH is the #1 remote
+    brute-force target; SOC teams need specific visibility.
+    """
+    findings: List[Finding] = []
+    window = dt.timedelta(minutes=time_window_minutes)
+
+    # Detect root targeting
+    root_failures = [ev for ev in events if ev.result == "failure" and ev.username == "root"]
+    root_ips = {ev.ip for ev in root_failures if ev.ip_type == "public"}
+    if len(root_failures) >= 3:
+        findings.append(Finding(
+            "HIGH",
+            f"SSH root brute-force: {len(root_failures)} failed root login attempts from {len(root_ips)} public IPs",
+            key="ssh_root_brute",
+            context={"root_fail_count": str(len(root_failures)), "source_ips": str(len(root_ips))},
+        ))
+
+    # Detect 'invalid user' enumeration (user doesn't exist on system)
+    invalid_user_events = [ev for ev in events if "invalid user" in ev.raw.lower()]
+    if len(invalid_user_events) >= fail_threshold:
+        invalid_ips = Counter(ev.ip for ev in invalid_user_events)
+        top_ip, top_count = invalid_ips.most_common(1)[0]
+        findings.append(Finding(
+            "MED",
+            f"SSH user enumeration: {len(invalid_user_events)} 'invalid user' attempts "
+            f"({len(invalid_ips)} IPs, top: {top_ip} with {top_count} attempts)",
+            key="ssh_enum",
+            context={"top_ip": top_ip},
+        ))
+
+    # Detect compromised account: success immediately after many failures
+    failures_by_ip: Dict[str, List[AuthEvent]] = {}
+    for ev in events:
+        if ev.result == "failure":
+            failures_by_ip.setdefault(ev.ip, []).append(ev)
+
+    for ev in events:
+        if ev.result == "success" and ev.ip in failures_by_ip:
+            recent_fails = [
+                f for f in failures_by_ip[ev.ip]
+                if 0 < (ev.timestamp - f.timestamp).total_seconds() <= window.total_seconds()
+            ]
+            if len(recent_fails) >= fail_threshold:
+                findings.append(Finding(
+                    "HIGH",
+                    f"SSH compromise indicator: {ev.username}@{ev.ip}  -- "
+                    f"success after {len(recent_fails)} failures in {time_window_minutes}m",
+                    key=f"ssh_compromise:{ev.ip}:{ev.username}",
+                    context={"user": ev.username, "ip": ev.ip},
+                ))
+
+    return findings
+
+
+def generate_block_recommendations(events: List[AuthEvent],
+                                    fail_threshold: int) -> List[Dict[str, str]]:
+    """Generate IP blocking recommendations based on attack patterns.
+
+    Produces actionable firewall/iptables rules sorted by severity.
+
+    Why: SOC analysts need immediately actionable output, not just alerts.
+    Block recommendations with confidence scores help triage.
+    """
+    recommendations = []
+
+    failures_by_ip: Dict[str, int] = Counter()
+    success_by_ip: Dict[str, int] = Counter()
+    for ev in events:
+        if ev.result == "failure":
+            failures_by_ip[ev.ip] += 1
+        else:
+            success_by_ip[ev.ip] += 1
+
+    for ip, fail_count in failures_by_ip.most_common():
+        if fail_count < fail_threshold:
+            continue
+
+        ip_class = _classify_ip(ip)
+        success_count = success_by_ip.get(ip, 0)
+        fail_ratio = fail_count / max(fail_count + success_count, 1)
+
+        # Confidence scoring
+        if fail_ratio > 0.95 and ip_class == "public":
+            confidence = "HIGH"
+            action = "BLOCK"
+        elif fail_ratio > 0.8:
+            confidence = "MEDIUM"
+            action = "RATE_LIMIT"
+        else:
+            confidence = "LOW"
+            action = "MONITOR"
+
+        recommendations.append({
+            "ip": ip,
+            "ip_type": ip_class,
+            "failures": str(fail_count),
+            "successes": str(success_count),
+            "fail_ratio": f"{fail_ratio:.0%}",
+            "confidence": confidence,
+            "action": action,
+            "iptables_rule": f"iptables -A INPUT -s {ip} -j DROP",
+            "ufw_rule": f"ufw deny from {ip}",
+        })
+
+    return sorted(recommendations, key=lambda r: r["confidence"], reverse=False)
 
 
 def ml_anomaly_detector(events: List[AuthEvent]) -> List[Finding]:
@@ -596,7 +714,7 @@ def _summarize(events: List[AuthEvent], total_lines: int) -> Dict[str, str]:
 
 def _print_summary(summary: Dict[str, str]) -> None:
     print("=== Log Analysis Summary ===")
-    print(f"  Time span   : {summary['time_start']} → {summary['time_end']}")
+    print(f"  Time span   : {summary['time_start']} -> {summary['time_end']}")
     print(
         f"  Total events: {summary['total_events']} ({summary['failures']} failures, {summary['successes']} successes)"
     )
@@ -618,26 +736,73 @@ def _findings_to_json(findings: List[Finding]) -> List[Dict[str, str]]:
 
 
 def _generate_sample_log(path: str) -> None:
-    """Generate a small, realistic sample log file for quick testing."""
+    """Generate a realistic sample log file with embedded attack patterns.
+
+    Patterns included:
+    1. Normal user traffic (various times)
+    2. SSH brute-force (rapid failures from single IP)
+    3. Password spray (many users, few attempts each)
+    4. Credential stuffing (failures + successes)
+    5. Off-hours login (anomaly)
+    6. Root login attempts
+    7. Invalid user attempts (enumeration)
+    """
     users = ["alice", "bob", "carol", "dave", "erin", "frank"]
-    ips = ["203.0.113.8", "203.0.113.9", "198.51.100.42", "203.0.113.20"]
+    normal_ips = ["192.168.1.10", "192.168.1.11", "10.0.0.5"]
+    attacker_ips = ["203.0.113.8", "203.0.113.9", "198.51.100.42", "203.0.113.20"]
     now = dt.datetime.utcnow().replace(microsecond=0)
 
     lines = []
-    for i in range(10):
-        ts = (now - dt.timedelta(minutes=10 - i)).strftime("%Y-%m-%dT%H:%M:%SZ")
-        user = random.choice(users)
-        ip = random.choice(ips)
-        res = random.choice(["failure", "failure", "success"])
-        lines.append(f"{ts} webauth user={user} ip={ip} result={res}\n")
 
-    # Inject a brute-force pattern
-    for i in range(5):
-        ts = (now - dt.timedelta(minutes=5 - i)).strftime("%b %d %H:%M:%S")
+    # 1) Normal traffic (daytime logins)
+    for i in range(15):
+        ts = (now - dt.timedelta(hours=2, minutes=15 - i)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        user = users[i % len(users)]
+        ip = normal_ips[i % len(normal_ips)]
+        lines.append(f"{ts} webauth user={user} ip={ip} result=success\n")
+
+    # 2) SSH brute-force from single IP (classic pattern)
+    for i in range(8):
+        ts = (now - dt.timedelta(minutes=10 - i)).strftime("%b %d %H:%M:%S")
         lines.append(f"{ts} server sshd[1234]: Failed password for alice from 203.0.113.8 port 53321 ssh2\n")
+    # Success after brute-force = compromise indicator
     lines.append(
         f"{now.strftime('%b %d %H:%M:%S')} server sshd[1234]: Accepted password for alice from 203.0.113.8 port 53321 ssh2\n"
     )
+
+    # 3) Password spray (1-2 attempts per user from same IP)
+    spray_ip = "198.51.100.42"
+    for user in users:
+        ts = (now - dt.timedelta(minutes=8)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        lines.append(f"{ts} webauth user={user} ip={spray_ip} result=failure\n")
+
+    # 4) Root login attempts from public IP
+    for i in range(5):
+        ts = (now - dt.timedelta(minutes=6 - i)).strftime("%b %d %H:%M:%S")
+        lines.append(f"{ts} server sshd[5678]: Failed password for root from 203.0.113.20 port 44891 ssh2\n")
+
+    # 5) Invalid user attempts (enumeration)
+    fake_users = ["admin", "test", "guest", "oracle", "postgres"]
+    for user in fake_users:
+        ts = (now - dt.timedelta(minutes=4)).strftime("%b %d %H:%M:%S")
+        lines.append(f"{ts} server sshd[9012]: Failed password for invalid user {user} from 203.0.113.9 port 55123 ssh2\n")
+
+    # 6) Off-hours login (3 AM success = anomaly)
+    off_hour = now.replace(hour=3, minute=15)
+    ts = off_hour.strftime("%Y-%m-%dT%H:%M:%SZ")
+    lines.append(f"{ts} webauth user=carol ip=198.51.100.42 result=success\n")
+
+    # 7) Credential stuffing (many failures, then some successes)
+    stuff_ip = "203.0.113.9"
+    for i in range(6):
+        ts = (now - dt.timedelta(minutes=3, seconds=30 - i * 5)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        user = users[i % len(users)]
+        lines.append(f"{ts} webauth user={user} ip={stuff_ip} result=failure\n")
+    for user in ["bob", "erin"]:
+        ts = (now - dt.timedelta(minutes=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        lines.append(f"{ts} webauth user={user} ip={stuff_ip} result=success\n")
+
+    random.shuffle(lines)  # Simulate real log interleaving
 
     with open(path, "w", encoding="utf-8") as f:
         f.writelines(lines)
@@ -651,6 +816,8 @@ def main() -> None:
     parser.add_argument("--fail-threshold", type=int, default=5, help="Failures to trigger brute-force detection")
     parser.add_argument("--time-window", type=int, default=5, help="Time window in minutes")
     parser.add_argument("--enable-ml", action="store_true", help="Enable ML anomaly detection (Isolation Forest)")
+    parser.add_argument("--recommend-blocks", action="store_true",
+                        help="Generate IP blocking recommendations with firewall rules")
     parser.add_argument("--output-json", help="Write findings to JSON file for SIEM ingestion")
     parser.add_argument("--spray-user-threshold", type=int, default=5, help="Distinct users to flag password spray")
     parser.add_argument("--spray-max-attempts", type=int, default=2, help="Max attempts per user in a spray window")
@@ -679,6 +846,7 @@ def main() -> None:
 
     findings: List[Finding] = []
     findings.extend(brute_force_detector(events, args.fail_threshold, args.time_window))
+    findings.extend(ssh_bruteforce_detector(events, args.fail_threshold, args.time_window))
     findings.extend(password_spray_detector(
         events,
         args.time_window,
@@ -699,17 +867,33 @@ def main() -> None:
 
     if not findings:
         print("No anomalies detected.")
-        return
+    else:
+        # Human-readable output
+        for f in findings:
+            print(f"[{f.severity}] {f.message}")
 
-    # Human-readable output
-    for f in findings:
-        print(f"[{f.severity}] {f.message}")
+    # IP block recommendations
+    if args.recommend_blocks:
+        recs = generate_block_recommendations(events, args.fail_threshold)
+        if recs:
+            print("\n=== IP Block Recommendations ===")
+            for r in recs:
+                icon = {"HIGH": "[!]", "MEDIUM": "[*]", "LOW": "[+]"}.get(r["confidence"], "[ ]")
+                print(f"  {icon} [{r['confidence']}] {r['action']} {r['ip']} "
+                      f"({r['ip_type']})  -- {r['failures']} failures, {r['successes']} successes ({r['fail_ratio']})")
+                if r["action"] == "BLOCK":
+                    print(f"      iptables: {r['iptables_rule']}")
+                    print(f"      ufw     : {r['ufw_rule']}")
 
     if args.output_json:
         payload = {
             "summary": summary,
             "findings": _findings_to_json(findings),
         }
+        if args.recommend_blocks:
+            payload["block_recommendations"] = generate_block_recommendations(
+                events, args.fail_threshold
+            )
         with open(args.output_json, "w", encoding="utf-8") as f:
             json.dump(payload, f, indent=2)
         print(f"\nFindings written to {args.output_json}")

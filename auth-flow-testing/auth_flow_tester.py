@@ -23,21 +23,21 @@ Usage:
 Sample output (abridged):
   === Auth Flow Tester ===
 
-  Step 1: Pre-login GET → 200
+  Step 1: Pre-login GET -> 200
     Cookies: JSESSIONID=abc123def456
-  Step 2: Login POST → 302 (redirect to /dashboard)
+  Step 2: Login POST -> 302 (redirect to /dashboard)
     Cookies: JSESSIONID=abc123def456  ← UNCHANGED!
     Tokens: eyJhbGciOiJIUzI1NiI...
-  Step 3: Bad-password POST → 200 (login rejected ✓)
-  Step 4: Second login POST → 200
+  Step 3: Bad-password POST -> 200 (login rejected OK)
+  Step 4: Second login POST -> 200
     Tokens: eyJhbGciOiJIUzI1NiI... ← same token!
-  Step 5: Logout → 302
-  Step 6: Post-logout access → 200 ← should be 401!
+  Step 5: Logout -> 302
+  Step 6: Post-logout access -> 200 ← should be 401!
 
   Findings:
-    [HIGH] Session fixation — JSESSIONID unchanged after login
-    [HIGH] Post-logout access — protected resource still returns 200
-    [MED]  Token reuse — same JWT across logins
+    [HIGH] Session fixation  -- JSESSIONID unchanged after login
+    [HIGH] Post-logout access  -- protected resource still returns 200
+    [MED]  Token reuse  -- same JWT across logins
     [MED]  Missing HttpOnly on session cookie
 
 Limitations:
@@ -130,7 +130,7 @@ def estimate_session_entropy(value: str) -> float:
     """
     Estimate entropy of a session ID.
     Why: Low-entropy session IDs are guessable via brute force.
-    OWASP recommends ≥64 bits of entropy for session tokens.
+    OWASP recommends >=64 bits of entropy for session tokens.
     """
     charset = set(value)
     pool = 0
@@ -164,7 +164,7 @@ def check_cookie_security(jar: CookieJar) -> List[Finding]:
         if not is_session_cookie(cookie.name):
             continue
 
-        # HttpOnly check — Cookie object stores this in _rest or similar
+        # HttpOnly check  -- Cookie object stores this in _rest or similar
         # CookieJar doesn't expose HttpOnly easily; check via has_nonstandard_attr
         # We'll check what we can from the cookie attributes
         if not cookie.secure:
@@ -175,7 +175,7 @@ def check_cookie_security(jar: CookieJar) -> List[Finding]:
                 remediation="Add Secure flag to prevent MITM session hijack",
             ))
 
-        # Domain scope — overly broad
+        # Domain scope  -- overly broad
         if cookie.domain and cookie.domain.startswith("."):
             parts = cookie.domain.strip(".").split(".")
             if len(parts) <= 2:
@@ -192,8 +192,8 @@ def check_cookie_security(jar: CookieJar) -> List[Finding]:
             findings.append(Finding(
                 severity="MED",
                 issue=f"Low session entropy on {cookie.name}",
-                evidence=f"Estimated {entropy:.0f} bits (OWASP recommends ≥64)",
-                remediation="Use cryptographically random session IDs of ≥128 bits",
+                evidence=f"Estimated {entropy:.0f} bits (OWASP recommends >=64)",
+                remediation="Use cryptographically random session IDs of >=128 bits",
             ))
 
     return findings
@@ -270,7 +270,7 @@ def run_auth_flow(
     status, body, final = send_request(opener, "GET", login_url, headers=extra_headers, insecure=insecure)
     cookies_pre = cookie_dict(jar)
     steps.append(StepResult("Pre-login GET", status, cookies_pre, extract_tokens(body),
-                            [f"Redirect → {final}" if final != login_url else "No redirect"]))
+                            [f"Redirect -> {final}" if final != login_url else "No redirect"]))
 
     # --- Step 2: Login POST (valid credentials) ---
     if json_body:
@@ -289,11 +289,11 @@ def run_auth_flow(
     tokens_post = extract_tokens(body2)
     notes2 = []
     if final2 != login_url:
-        notes2.append(f"Redirect → {final2}")
+        notes2.append(f"Redirect -> {final2}")
     if 200 <= status2 < 400:
         notes2.append("Login appears successful")
     else:
-        notes2.append(f"Login returned {status2} — may have failed")
+        notes2.append(f"Login returned {status2}  -- may have failed")
     steps.append(StepResult("Login POST", status2, cookies_post, tokens_post, notes2))
 
     # --- Step 3: Bad password test ---
@@ -309,7 +309,7 @@ def run_auth_flow(
                                            headers=login_headers, insecure=insecure)
     bad_notes = []
     if status_bad == status2 and "error" not in body_bad.lower() and "invalid" not in body_bad.lower():
-        bad_notes.append("⚠ Server returned same status as valid login!")
+        bad_notes.append("[!] Server returned same status as valid login!")
         findings.append(Finding(
             severity="HIGH",
             issue="Login does not reject bad credentials differently",
@@ -317,10 +317,10 @@ def run_auth_flow(
             remediation="Return distinct error on failed auth; avoid information leakage",
         ))
     else:
-        bad_notes.append("Login correctly rejects bad credentials ✓")
+        bad_notes.append("Login correctly rejects bad credentials OK")
     steps.append(StepResult("Bad-password POST", status_bad, cookie_dict(jar_bad), [], bad_notes))
 
-    # --- Step 4: Second login — token reuse check ---
+    # --- Step 4: Second login  -- token reuse check ---
     status3, body3, _ = send_request(opener, "POST", login_url, data=post_data,
                                      headers=login_headers, insecure=insecure)
     cookies_post2 = cookie_dict(jar)
@@ -368,7 +368,7 @@ def run_auth_flow(
         post_logout_notes = []
 
         if 200 <= status5 < 300 and protected_url:
-            post_logout_notes.append("⚠ Protected resource still accessible after logout!")
+            post_logout_notes.append("[!] Protected resource still accessible after logout!")
             findings.append(Finding(
                 severity="HIGH",
                 issue="Post-logout access allowed",
@@ -376,7 +376,7 @@ def run_auth_flow(
                 remediation="Invalidate session server-side on logout; check session validity per request",
             ))
         else:
-            post_logout_notes.append("Access correctly denied after logout ✓")
+            post_logout_notes.append("Access correctly denied after logout OK")
 
         steps.append(StepResult("Post-logout access", status5, cookies_after, [],
                                 post_logout_notes))
@@ -405,7 +405,7 @@ def print_report(steps: List[StepResult], findings: List[Finding]) -> None:
     print("=== Auth Flow Tester ===\n")
 
     for i, s in enumerate(steps, 1):
-        print(f"Step {i}: {s.name} → {s.status}")
+        print(f"Step {i}: {s.name} -> {s.status}")
         if s.cookies:
             for k, v in s.cookies.items():
                 marker = " [session]" if is_session_cookie(k) else ""
@@ -426,7 +426,7 @@ def print_report(steps: List[StepResult], findings: List[Finding]) -> None:
             print(f"    Remediation: {f.remediation}")
             print()
     else:
-        print("Findings: None detected — auth flow looks secure ✓\n")
+        print("Findings: None detected  -- auth flow looks secure OK\n")
 
     # Educational section
     print("=" * 55)
@@ -436,10 +436,10 @@ def print_report(steps: List[StepResult], findings: List[Finding]) -> None:
     print("    - Regenerate session ID on login (prevents fixation)")
     print("    - Invalidate session on logout AND password change")
     print("    - Set Secure + HttpOnly + SameSite=Lax on session cookies")
-    print("    - Use ≥128-bit random session IDs (≥64 bits entropy)")
+    print("    - Use >=128-bit random session IDs (>=64 bits entropy)")
     print()
     print("  Token handling:")
-    print("    - Short-lived access tokens (5–15 min)")
+    print("    - Short-lived access tokens (5-15 min)")
     print("    - Rotate refresh tokens on each use (detect theft)")
     print("    - Bind tokens to device/IP fingerprint for high-value actions")
     print()
@@ -461,7 +461,7 @@ def print_report(steps: List[StepResult], findings: List[Finding]) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Auth flow tester — detects fixation, reuse, and invalidation flaws",
+        description="Auth flow tester  -- detects fixation, reuse, and invalidation flaws",
     )
     parser.add_argument("--login-url", required=True, help="Login endpoint URL")
     parser.add_argument("--username", required=True, help="Valid username")

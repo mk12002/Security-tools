@@ -1,5 +1,5 @@
 """
-TOOL 4 — Cloud Bucket Exposure Checker
+TOOL 4  -- Cloud Bucket Exposure Checker
 =======================================
 A production-quality CLI tool to assess cloud storage bucket exposure using
 safe, non-invasive HTTP checks. Supports AWS S3, Google Cloud Storage (GCS),
@@ -33,11 +33,11 @@ Sample output:
   Region   : us-east-1 (auto-detected)
   URL      : https://my-company-logs.s3.us-east-1.amazonaws.com
 
-  [HIGH] Public LIST    : YES — bucket contents (object names) are visible
-  [HIGH] Public READ    : YES — objects can be downloaded by anyone
-  [HIGH] Public WRITE   : YES — anyone can upload or overwrite objects
-  [MED]  Public ACL     : YES — permission grants are visible
-  [MED]  Static hosting : YES — bucket is configured as a website
+  [HIGH] Public LIST    : YES  -- bucket contents (object names) are visible
+  [HIGH] Public READ    : YES  -- objects can be downloaded by anyone
+  [HIGH] Public WRITE   : YES  -- anyone can upload or overwrite objects
+  [MED]  Public ACL     : YES  -- permission grants are visible
+  [MED]  Static hosting : YES  -- bucket is configured as a website
 
 Remediation:
   - Enable S3 Block Public Access at account + bucket level
@@ -90,7 +90,7 @@ class BucketReport:
 # ---------------------------------------------------------------------------
 # HTTP helpers
 # ---------------------------------------------------------------------------
-# Shared SSL context — verifies certs but works broadly
+# Shared SSL context  -- verifies certs but works broadly
 _SSL_CTX = ssl.create_default_context()
 
 
@@ -168,7 +168,7 @@ def _check_public_list(url: str, provider: str) -> Tuple[bool, str, List[str]]:
     """Check if bucket listing is public. Returns (exposed, detail, sample_keys).
 
     Why we extract sample keys: if listing works, we can use a real key to
-    test public READ — much more reliable than guessing random keys.
+    test public READ  -- much more reliable than guessing random keys.
     """
     if provider == "aws":
         check_url = url + "?list-type=2&max-keys=5"
@@ -209,11 +209,11 @@ def _check_public_read(url: str, sample_keys: List[str]) -> Tuple[bool, str]:
             return True, f'Object "{key}" is publicly downloadable'
         return False, f'Object "{key}" returned {status}'
 
-    # No keys available — probe with a random name
+    # No keys available  -- probe with a random name
     rand_key = "probe-" + "".join(random.choices(string.ascii_lowercase, k=10))
     status, _, _ = _http_request(url.rstrip("/") + "/" + rand_key)
     if status == 200:
-        return True, "Random key returned 200 (unexpected — may be a catch-all)"
+        return True, "Random key returned 200 (unexpected  -- may be a catch-all)"
     if status == 404:
         return False, "Random key returned 404 (read MAY still be public but unconfirmed)"
     return False, f"Random key returned {status}"
@@ -230,7 +230,7 @@ def _check_public_write(url: str) -> Tuple[bool, str]:
     test_url = url.rstrip("/") + "/" + rand_key
     status, _, _ = _http_request(test_url, method="PUT", data=b"bucket-exposure-test")
     if status in (200, 201, 204):
-        return True, f"Upload succeeded (status {status}) — object: {rand_key}"
+        return True, f"Upload succeeded (status {status})  -- object: {rand_key}"
     return False, f"Upload returned {status}"
 
 
@@ -374,7 +374,7 @@ def print_report(report: BucketReport) -> None:
     exposed_any = False
     for f in report.findings:
         tag = "YES" if f.result else "NO"
-        print(f"  [{f.level:4s}] {f.check:14s}: {tag} — {f.detail}")
+        print(f"  [{f.level:4s}] {f.check:14s}: {tag}  -- {f.detail}")
         if f.result:
             exposed_any = True
 

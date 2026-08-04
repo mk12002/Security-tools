@@ -29,7 +29,7 @@ Sample output (abridged):
   [HIGH] http://169.254.169.254/latest/meta-data/
     Status: 200 | 89ms | Diff: -2800 bytes
     Signals: Response contains metadata keywords; size differs from baseline
-    Why: Cloud metadata endpoint responded — IAM credential theft possible
+    Why: Cloud metadata endpoint responded  -- IAM credential theft possible
 
   [MED] http://127.0.0.1 (decimal: 2130706433)
     Status: 200 | 340ms | Diff: +0 bytes
@@ -73,7 +73,7 @@ class ProbeResult:
 
 
 # ---------------------------------------------------------------------------
-# Payload bank — categorized for interview explanation
+# Payload bank  -- categorized for interview explanation
 # ---------------------------------------------------------------------------
 # Why multiple encodings: WAFs often block "127.0.0.1" literally but miss
 # equivalent representations like decimal IP, IPv6, or URL-encoded forms.
@@ -91,15 +91,15 @@ PAYLOADS: List[Dict[str, str]] = [
     {"url": "http://[::1]", "cat": "localhost_ipv6",
      "why": "IPv6 loopback; filters may only check IPv4"},
     {"url": "http://127.1", "cat": "localhost_bypass",
-     "why": "Shortened IP — OS interprets as 127.0.0.1"},
+     "why": "Shortened IP  -- OS interprets as 127.0.0.1"},
 
     # --- Cloud metadata ---
     {"url": "http://169.254.169.254/latest/meta-data/", "cat": "aws_metadata",
-     "why": "AWS instance metadata — exposes IAM credentials"},
+     "why": "AWS instance metadata  -- exposes IAM credentials"},
     {"url": "http://169.254.169.254/metadata/instance?api-version=2021-02-01", "cat": "azure_metadata",
-     "why": "Azure IMDS — exposes managed identity tokens"},
+     "why": "Azure IMDS  -- exposes managed identity tokens"},
     {"url": "http://metadata.google.internal/computeMetadata/v1/", "cat": "gcp_metadata",
-     "why": "GCP metadata — exposes service account tokens"},
+     "why": "GCP metadata  -- exposes service account tokens"},
 
     # --- Private networks ---
     {"url": "http://10.0.0.1", "cat": "private_rfc1918",
@@ -216,7 +216,7 @@ def analyze(
         signals.append(f"Server error (HTTP {status}) on internal target")
         severity = "MED"
     elif status != baseline_status:
-        signals.append(f"Status code changed ({baseline_status} → {status})")
+        signals.append(f"Status code changed ({baseline_status} -> {status})")
 
     # Metadata keyword detection in response body
     content_lower = content.decode("utf-8", errors="ignore").lower()
@@ -231,7 +231,7 @@ def analyze(
         signals.append("Timeout suggests server attempted internal connection")
         severity = "MED"
     elif error and "refused" in error.lower():
-        signals.append("Connection refused — port closed but server tried to reach it")
+        signals.append("Connection refused  -- port closed but server tried to reach it")
         severity = "MED"
 
     # Cloud metadata category gets elevated severity if accepted
@@ -310,7 +310,7 @@ def print_report(url: str, param: str, results: List[ProbeResult], baseline_ms: 
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="SSRF detection tool — injects internal IP payloads and analyzes response",
+        description="SSRF detection tool  -- injects internal IP payloads and analyzes response",
     )
     parser.add_argument("--url", required=True, help="Target endpoint URL")
     parser.add_argument("--param", required=True, help="Parameter to inject payloads into")
@@ -353,7 +353,7 @@ def main() -> None:
 
         results.append(ProbeResult(
             payload=p["url"],
-            category=f"{p['cat']} — {p['why']}",
+            category=f"{p['cat']}  -- {p['why']}",
             status=status,
             elapsed_ms=elapsed_ms,
             response_len=len(content),

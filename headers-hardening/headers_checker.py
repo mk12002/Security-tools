@@ -20,16 +20,16 @@ Sample output (abridged):
   Target: https://example.com
   Grade : C (55/100)
 
-  [HIGH] Content-Security-Policy — MISSING
+  [HIGH] Content-Security-Policy  -- MISSING
     Why: Mitigates XSS by restricting script/style sources
     Default: default-src 'self'; script-src 'self'; object-src 'none'
 
-  [MED] Strict-Transport-Security — WEAK
+  [MED] Strict-Transport-Security  -- WEAK
     Value: max-age=3600
     Issue: max-age too short (<1 year); preload missing
     Default: max-age=31536000; includeSubDomains; preload
 
-  [PASS] X-Content-Type-Options: nosniff ✓
+  [PASS] X-Content-Type-Options: nosniff OK
 
 Limitations:
   - Checks a single URL; headers may vary per path or content type.
@@ -68,7 +68,7 @@ class HeaderCheck:
 
 
 # ---------------------------------------------------------------------------
-# Header definitions — 10 security headers
+# Header definitions  -- 10 security headers
 # ---------------------------------------------------------------------------
 # Why 10: covers OWASP Secure Headers Project recommendations plus modern
 # cross-origin isolation headers that are increasingly required.
@@ -78,7 +78,7 @@ HEADER_SPECS = [
         "name": "content-security-policy",
         "display": "Content-Security-Policy",
         "why": "Mitigates XSS by restricting which sources can load scripts, styles, images, etc.",
-        "owasp": "OWASP ASVS V14.4.1 — CSP",
+        "owasp": "OWASP ASVS V14.4.1  -- CSP",
         "default": "default-src 'self'; script-src 'self'; style-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'",
         "weight": 15,
         "weak_check": "_check_csp",
@@ -87,7 +87,7 @@ HEADER_SPECS = [
         "name": "strict-transport-security",
         "display": "Strict-Transport-Security",
         "why": "Forces HTTPS; prevents SSL stripping and downgrade attacks.",
-        "owasp": "OWASP ASVS V9.1.1 — HSTS",
+        "owasp": "OWASP ASVS V9.1.1  -- HSTS",
         "default": "max-age=31536000; includeSubDomains; preload",
         "weight": 15,
         "weak_check": "_check_hsts",
@@ -96,7 +96,7 @@ HEADER_SPECS = [
         "name": "x-content-type-options",
         "display": "X-Content-Type-Options",
         "why": "Prevents MIME sniffing; stops browsers from interpreting files as different types.",
-        "owasp": "OWASP ASVS V14.4.2 — MIME Sniffing",
+        "owasp": "OWASP ASVS V14.4.2  -- MIME Sniffing",
         "default": "nosniff",
         "weight": 10,
         "weak_check": "_check_xcto",
@@ -105,7 +105,7 @@ HEADER_SPECS = [
         "name": "x-frame-options",
         "display": "X-Frame-Options",
         "why": "Prevents clickjacking by controlling iframe embedding.",
-        "owasp": "OWASP ASVS V14.4.3 — Clickjacking",
+        "owasp": "OWASP ASVS V14.4.3  -- Clickjacking",
         "default": "DENY",
         "weight": 10,
         "weak_check": "_check_xfo",
@@ -114,7 +114,7 @@ HEADER_SPECS = [
         "name": "referrer-policy",
         "display": "Referrer-Policy",
         "why": "Controls referrer leakage; prevents URLs with tokens from leaking to third parties.",
-        "owasp": "OWASP ASVS V13.2 — Referrer Policy",
+        "owasp": "OWASP ASVS V13.2  -- Referrer Policy",
         "default": "strict-origin-when-cross-origin",
         "weight": 8,
         "weak_check": "_check_referrer",
@@ -123,7 +123,7 @@ HEADER_SPECS = [
         "name": "permissions-policy",
         "display": "Permissions-Policy",
         "why": "Restricts powerful browser APIs (camera, mic, geolocation) to reduce attack surface.",
-        "owasp": "OWASP ASVS V14.4 — Feature Policy",
+        "owasp": "OWASP ASVS V14.4  -- Feature Policy",
         "default": "geolocation=(), microphone=(), camera=(), payment=()",
         "weight": 8,
         "weak_check": None,
@@ -132,7 +132,7 @@ HEADER_SPECS = [
         "name": "cross-origin-opener-policy",
         "display": "Cross-Origin-Opener-Policy",
         "why": "Isolates browsing context; prevents Spectre-like cross-origin attacks.",
-        "owasp": "OWASP — Cross-Origin Isolation",
+        "owasp": "OWASP  -- Cross-Origin Isolation",
         "default": "same-origin",
         "weight": 8,
         "weak_check": None,
@@ -141,7 +141,7 @@ HEADER_SPECS = [
         "name": "cross-origin-resource-policy",
         "display": "Cross-Origin-Resource-Policy",
         "why": "Prevents other origins from loading your resources (images, scripts).",
-        "owasp": "OWASP — Cross-Origin Isolation",
+        "owasp": "OWASP  -- Cross-Origin Isolation",
         "default": "same-origin",
         "weight": 8,
         "weak_check": None,
@@ -150,7 +150,7 @@ HEADER_SPECS = [
         "name": "cross-origin-embedder-policy",
         "display": "Cross-Origin-Embedder-Policy",
         "why": "Requires resources to explicitly grant permission to be loaded cross-origin.",
-        "owasp": "OWASP — Cross-Origin Isolation",
+        "owasp": "OWASP  -- Cross-Origin Isolation",
         "default": "require-corp",
         "weight": 8,
         "weak_check": None,
@@ -159,7 +159,7 @@ HEADER_SPECS = [
         "name": "x-xss-protection",
         "display": "X-XSS-Protection",
         "why": "Legacy XSS filter (deprecated in modern browsers but shows security awareness).",
-        "owasp": "OWASP — Legacy Header",
+        "owasp": "OWASP  -- Legacy Header",
         "default": "0  (disable; rely on CSP instead)",
         "weight": 5,
         "weak_check": "_check_xxss",
@@ -168,9 +168,9 @@ HEADER_SPECS = [
 
 # Dangerous headers that should NOT be present
 DANGEROUS_HEADERS = {
-    "server": "Leaks server software/version — aids attacker reconnaissance",
-    "x-powered-by": "Leaks framework/language — aids targeted exploit selection",
-    "x-aspnet-version": "Leaks ASP.NET version — aids targeted attacks",
+    "server": "Leaks server software/version  -- aids attacker reconnaissance",
+    "x-powered-by": "Leaks framework/language  -- aids targeted exploit selection",
+    "x-aspnet-version": "Leaks ASP.NET version  -- aids targeted attacks",
 }
 
 
@@ -203,11 +203,11 @@ def _check_hsts(value: str) -> Optional[str]:
     if m:
         age = int(m.group(1))
         if age < 31536000:  # less than 1 year
-            issues.append(f"max-age={age} is too short (recommend ≥31536000)")
+            issues.append(f"max-age={age} is too short (recommend >=31536000)")
     else:
         issues.append("max-age directive missing")
     if "includesubdomains" not in value.lower():
-        issues.append("includeSubDomains missing — subdomains not protected")
+        issues.append("includeSubDomains missing  -- subdomains not protected")
     return "; ".join(issues) if issues else None
 
 
@@ -300,7 +300,7 @@ def analyze(headers: Dict[str, str]) -> List[HeaderCheck]:
             ))
             continue
 
-        # Present — check for weak values
+        # Present  -- check for weak values
         issue = ""
         weak_check = spec.get("weak_check")
         if weak_check and weak_check in VALIDATORS:
@@ -335,7 +335,7 @@ def check_dangerous(headers: Dict[str, str]) -> List[HeaderCheck]:
                 name=name, display_name=name.title(), present=True,
                 value=headers[name], severity="LOW", status="REMOVE",
                 issue=why, why="Information disclosure aids attacker reconnaissance.",
-                owasp_ref="OWASP ASVS V14.3 — Information Leakage",
+                owasp_ref="OWASP ASVS V14.3  -- Information Leakage",
                 secure_default="(remove this header)",
                 points=0,
             ))
@@ -378,17 +378,17 @@ def print_report(url: str, results: List[HeaderCheck], dangerous: List[HeaderChe
     # Group by status
     for r in results:
         if r.status == "MISSING":
-            print(f"[{r.severity}] {r.display_name} — MISSING")
+            print(f"[{r.severity}] {r.display_name}  -- MISSING")
             print(f"  Why    : {r.why}")
             print(f"  Default: {r.secure_default}")
             print(f"  OWASP  : {r.owasp_ref}")
         elif r.status == "WEAK":
-            print(f"[{r.severity}] {r.display_name} — WEAK")
+            print(f"[{r.severity}] {r.display_name}  -- WEAK")
             print(f"  Value  : {r.value}")
             print(f"  Issue  : {r.issue}")
             print(f"  Default: {r.secure_default}")
         else:
-            print(f"[PASS] {r.display_name}: {r.value[:60]} ✓")
+            print(f"[PASS] {r.display_name}: {r.value[:60]} OK")
         print()
 
     if dangerous:
@@ -402,11 +402,11 @@ def print_report(url: str, results: List[HeaderCheck], dangerous: List[HeaderChe
     print("=" * 55)
     print("Security headers explained (interview-ready):")
     print()
-    print("  CSP: The most impactful header — prevents XSS even if input validation fails.")
+    print("  CSP: The most impactful header  -- prevents XSS even if input validation fails.")
     print("  HSTS: Once set, browser refuses HTTP for that domain (protects from MITM).")
     print("  X-Content-Type-Options: nosniff prevents browser from guessing MIME types.")
     print("  COOP/CORP/COEP: Modern cross-origin isolation; required for SharedArrayBuffer.")
-    print("  X-XSS-Protection: DEPRECATED — disable it (set to 0) and rely on CSP instead.")
+    print("  X-XSS-Protection: DEPRECATED  -- disable it (set to 0) and rely on CSP instead.")
     print()
     print("  Implementation tips:")
     print("    - Add headers at reverse-proxy level (nginx/Cloudflare) for consistency")

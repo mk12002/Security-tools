@@ -1,5 +1,5 @@
 """
-TOOL 2 — Web Security Scanner (Misconfiguration Assessment)
+TOOL 2  -- Web Security Scanner (Misconfiguration Assessment)
 ===========================================================
 A production-quality CLI scanner that checks common web security
 misconfigurations **without exploitation**.
@@ -47,7 +47,7 @@ Sample output:
 
 Limitations & false positives (interview talking points):
 - Some apps omit CSP for legacy reasons; not always exploitable.
-- Reflection does not prove XSS — output encoding may neutralize it.
+- Reflection does not prove XSS  -- output encoding may neutralize it.
 - Cookie analysis only covers Set-Cookie headers in the response we receive.
 - CORS wildcard (*) is safe when no credentials are sent; context matters.
 - Single-page apps may set headers via meta tags, invisible to this scanner.
@@ -125,7 +125,7 @@ def fetch_url(
     resp = opener.open(req, timeout=timeout)
     status = resp.status
 
-    # Collect headers — multiple values for the same key joined with "; "
+    # Collect headers  -- multiple values for the same key joined with "; "
     headers: Dict[str, str] = {}
     for key in resp.headers:
         vals = resp.headers.get_all(key)
@@ -165,7 +165,7 @@ def check_https(url: str, timeout: int, user_agent: str) -> List[Issue]:
                 "HTTPS available but not enforced",
                 f"HTTPS responds at {parsed.netloc} but HTTP does not redirect",
                 "Users who type the URL without https:// are exposed.",
-                "Add a 301 redirect from HTTP → HTTPS and enable HSTS.",
+                "Add a 301 redirect from HTTP -> HTTPS and enable HSTS.",
             ))
         except Exception:
             pass  # HTTPS not available; the first finding is sufficient
@@ -280,7 +280,7 @@ def check_cors(headers: Dict[str, str]) -> List[Issue]:
     """Detect overly permissive CORS configuration.
 
     Why: Access-Control-Allow-Origin: * combined with credentials lets any
-    origin read authenticated responses — a full data-theft vector.
+    origin read authenticated responses  -- a full data-theft vector.
     """
     issues: List[Issue] = []
     acao = headers.get("access-control-allow-origin", "")
@@ -292,7 +292,7 @@ def check_cors(headers: Dict[str, str]) -> List[Issue]:
                 "HIGH",
                 "CORS wildcard with credentials",
                 "Access-Control-Allow-Origin: * and Allow-Credentials: true",
-                "Any origin can read authenticated responses — full data theft risk.",
+                "Any origin can read authenticated responses  -- full data theft risk.",
                 "Restrict ACAO to a specific trusted origin; never combine * with credentials.",
             ))
         else:
@@ -324,7 +324,7 @@ def xss_reflection_check(url: str, timeout: int, user_agent: str) -> List[Issue]
 
     Why context matters: reflection inside a tag attribute or <script> block
     is far more dangerous than inside a <p> text node with proper encoding.
-    We inject only benign canary tokens — never executable payloads.
+    We inject only benign canary tokens  -- never executable payloads.
     """
     parsed = urllib.parse.urlsplit(url)
     params = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
@@ -389,12 +389,12 @@ def analyze_cookies(headers: Dict[str, str]) -> List[Issue]:
     """Evaluate Set-Cookie attributes for security flags.
 
     Why these flags matter:
-    - Secure: cookie only sent over HTTPS — prevents network sniffing.
-    - HttpOnly: inaccessible to JavaScript — prevents theft via XSS.
-    - SameSite: limits cross-origin sending — mitigates CSRF.
+    - Secure: cookie only sent over HTTPS  -- prevents network sniffing.
+    - HttpOnly: inaccessible to JavaScript  -- prevents theft via XSS.
+    - SameSite: limits cross-origin sending  -- mitigates CSRF.
 
     Parsing note: Set-Cookie values can contain commas inside Expires dates
-    (e.g., "Thu, 01 Jan 2026 …") so naive comma-splitting is WRONG.
+    (e.g., "Thu, 01 Jan 2026 ...") so naive comma-splitting is WRONG.
     We split on the pattern ", <name>=" which starts a new cookie.
     """
     issues: List[Issue] = []

@@ -6,7 +6,7 @@ A practical, interview-ready IDS that scans web/server logs for:
   2. Anomaly-based outliers (statistical z-score or IsolationForest)
 
 Architecture mirrors real SOC tooling:
-  parse_events() → rule_engine() → anomaly_engine() → alert_generator() → report
+  parse_events() -> rule_engine() -> anomaly_engine() -> alert_generator() -> report
 
 Interview talking points:
   - Signature-based IDS: low false positives for known patterns, blind to novel attacks.
@@ -31,7 +31,7 @@ Sample ruleset (rules.json):
 Limitations:
   - Log format parsing is heuristic; custom formats may need regex tuning.
   - Time-window detection requires parseable timestamps.
-  - Anomaly detection needs ≥50 events to be meaningful.
+  - Anomaly detection needs >=50 events to be meaningful.
   - This is passive alerting; it does not block or respond.
 """
 
@@ -77,7 +77,7 @@ class Alert:
 
 
 # ---------------------------------------------------------------------------
-# Parsing — supports CLF, JSON, and key=value logs
+# Parsing  -- supports CLF, JSON, and key=value logs
 # ---------------------------------------------------------------------------
 # Why three parsers: real environments mix formats (nginx CLF, app JSON logs, WAF kv).
 
@@ -397,13 +397,13 @@ def anomaly_engine(events: List[Event], enabled: bool = True) -> List[Alert]:
 
 
 # ---------------------------------------------------------------------------
-# Alert generator — merge, deduplicate, prioritize
+# Alert generator  -- merge, deduplicate, prioritize
 # ---------------------------------------------------------------------------
 
 def alert_generator(rule_alerts: List[Alert], anomaly_alerts: List[Alert]) -> List[Alert]:
     """
     Consolidate alerts, removing duplicates and sorting by severity.
-    Why: SOC analysts need a concise, prioritized list — not raw noise.
+    Why: SOC analysts need a concise, prioritized list  -- not raw noise.
     """
     all_alerts = rule_alerts + anomaly_alerts
 
@@ -476,7 +476,7 @@ def generate_sample_log(path: str, num_events: int = 500) -> None:
     with open(path, "w", encoding="utf-8") as f:
         f.write("\n".join(lines) + "\n")
 
-    print(f"Generated {num_events} sample log events → {path}")
+    print(f"Generated {num_events} sample log events -> {path}")
 
 
 # ---------------------------------------------------------------------------
@@ -535,7 +535,7 @@ def print_report(events: List[Event], alerts: List[Alert]) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Simple IDS — signature + anomaly detection on log files",
+        description="Simple IDS  -- signature + anomaly detection on log files",
     )
     parser.add_argument("--logfile", help="Path to log file to analyze")
     parser.add_argument("--ruleset", help="JSON ruleset file (optional)")

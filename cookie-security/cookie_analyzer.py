@@ -1,5 +1,5 @@
 """
-TOOL 8 — Cookie Security Analyzer
+TOOL 8  -- Cookie Security Analyzer
 ==================================
 A production-quality CLI tool that fetches HTTP responses and performs a
 comprehensive security analysis of all Set-Cookie headers.
@@ -7,13 +7,13 @@ comprehensive security analysis of all Set-Cookie headers.
 Why this matters (interview-ready):
   Cookies store session identifiers, preferences, and tokens. If they lack
   proper security attributes, multiple attack classes become possible:
-  - Missing Secure   → session hijack via MITM on HTTP connections
-  - Missing HttpOnly → XSS can read document.cookie and exfiltrate sessions
-  - Missing SameSite → CSRF attacks can ride along with cross-origin requests
-  - SameSite=None    → explicitly allows cross-site sending (same as missing)
-  - Overly broad Domain → sibling subdomains can read/write the cookie
-  - No Expires/Max-Age on session cookies → they persist beyond browser close
-  - Missing __Host-/__Secure- prefix → no domain-locking guarantee
+  - Missing Secure   -> session hijack via MITM on HTTP connections
+  - Missing HttpOnly -> XSS can read document.cookie and exfiltrate sessions
+  - Missing SameSite -> CSRF attacks can ride along with cross-origin requests
+  - SameSite=None    -> explicitly allows cross-site sending (same as missing)
+  - Overly broad Domain -> sibling subdomains can read/write the cookie
+  - No Expires/Max-Age on session cookies -> they persist beyond browser close
+  - Missing __Host-/__Secure- prefix -> no domain-locking guarantee
 
 Usage examples:
   python cookie_security_analyzer.py --url https://example.com
@@ -220,7 +220,7 @@ def analyze_cookie(cookie: CookieInfo, target_url: str) -> CookieFinding:
         risks.append("CSRF: cross-site requests will include this cookie (browser default varies)")
         remediation.append("Add SameSite=Lax or SameSite=Strict")
     elif ss == "none":
-        # SameSite=None explicitly allows cross-site — same risk as missing
+        # SameSite=None explicitly allows cross-site  -- same risk as missing
         missing.append("SameSite (set to None)")
         risks.append("CSRF: SameSite=None explicitly allows cross-site sending")
         remediation.append("Change to SameSite=Lax unless cross-site use is intentional")
@@ -238,7 +238,7 @@ def analyze_cookie(cookie: CookieInfo, target_url: str) -> CookieFinding:
             remediation.append("Restrict domain to specific subdomain or use __Host- prefix")
 
     # --- __Host- / __Secure- prefix checks ---
-    # Why: __Host- cookies must have Secure, Path=/, and no Domain — providing
+    # Why: __Host- cookies must have Secure, Path=/, and no Domain  -- providing
     # strong binding to the exact origin.
     if cookie.name.startswith("__Host-"):
         if not cookie.secure or cookie.domain or cookie.path != "/":
@@ -256,7 +256,7 @@ def analyze_cookie(cookie: CookieInfo, target_url: str) -> CookieFinding:
     if cookie.max_age_seconds is not None and cookie.max_age_seconds > 86400 * 30:
         days = cookie.max_age_seconds // 86400
         risks.append(f"Long-lived cookie ({days}d): increases replay attack window")
-        remediation.append("Reduce Max-Age for session cookies (recommended: ≤24h)")
+        remediation.append("Reduce Max-Age for session cookies (recommended: <=24h)")
 
     # --- Severity ---
     if not missing and not risks:
