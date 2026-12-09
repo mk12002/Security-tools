@@ -1,47 +1,44 @@
 # Log Analyzer + Anomaly Detection
 
-## Problem Statement
-Security teams drown in log data. Attackers hide in volume — brute-force attempts, password sprays, and credential stuffing blend into thousands of legitimate auth events. Manual review doesn't scale.
+> `log-analysis/log_analyzer.py` - Updated in v2
 
-## Threat Model
-- **Attacker**: External actor attempting credential access via automated tools
-- **Techniques**: Brute force (many passwords, one user), password spray (one password, many users), credential stuffing (leaked username:password pairs)
-- **Goal**: Gain unauthorized access to accounts
+## Problem
+Credential attacks now hit SSH, Windows/AD and cloud consoles; analysts need one view with MITRE tagging and actionable blocks.
 
-## What the Tool Does
-Parses SSH/syslog/key-value/JSON logs and applies multiple detection engines:
-1. **Brute-force detection** — repeated failures from one IP against one user
-2. **Password spray detection** — single IP targeting many users with few attempts each
-3. **Credential stuffing detection** — many unique user+IP pairs failing simultaneously
-4. **Behavioral anomaly** — unusual hour-of-day activity per user
-5. **ML anomaly** — IsolationForest on per-IP feature vectors (optional sklearn)
-6. **Signal correlation** — combines multiple weak signals into high-confidence alerts
+## Threat model
+Brute force (T1110.001), password spraying (T1110.003), credential stuffing (T1110.004), valid-account abuse (T1078).
 
-## Detection Logic
-1. Parse each log line into structured events (IP, user, status, timestamp)
-2. Aggregate events into per-IP and per-user statistics
-3. Apply threshold-based rules (e.g., >5 failures in 5 minutes)
-4. Apply statistical/ML outlier detection on feature vectors
-5. Correlate: if an IP triggers both spray AND anomaly, elevate to HIGH
+## What it does
+- SSH logs with classic **and RFC 3339 timestamps**, `sshd-session`, password/publickey/keyboard-interactive, "Invalid user" lines
+- **Windows Security 4624/4625** JSON and **AWS CloudTrail ConsoleLogin** (with MFA flag)
+- Key=value and generic formats
+- Brute force, spraying, stuffing, behavioural anomalies, optional IsolationForest
+- MITRE ATT&CK IDs in text and JSON output
+- Block recommendations sorted by real confidence rank with iptables/**ip6tables**/**nft**/ufw rules
 
-## Example Usage
+## Usage
 ```bash
-python log_analyzer.py --logfile /var/log/auth.log --output-json report.json
+python log_analyzer.py --logfile /var/log/auth.log --recommend-blocks
+python log_analyzer.py --logfile events.jsonl --output-json findings.json --enable-ml
 python log_analyzer.py --generate-sample sample.log
 ```
 
-## Risks & False Positives
-- Shared IPs (NAT/VPN) can trigger brute-force alerts for legitimate users
-- Password spray thresholds need tuning per environment
-- ML anomaly detection needs sufficient data volume (>100 events)
+## How detection works
+- All formats normalise to one `AuthEvent` (timestamp UTC, user, IP, result, source, method).
+
+## Output and exit codes
+Human-readable report on stdout; `--output-json` where listed in `--help`. Exit codes: Report tool.
+
+## What changed in v2
+- Fixed recommendation sort (was alphabetical: HIGH, LOW, MEDIUM).
+- New formats, MITRE tags, IPv6/nftables rules, no deprecated utcnow().
 
 ## Limitations
-- No real-time streaming; processes complete log files
-- Timestamp parsing is best-effort across formats
-- Cannot determine if an attack succeeded (only flags attempts)
+- Year-less syslog timestamps assume the current year (rolled back if in the future).
+- Recommendations are advisory: logs are attacker-influenced input.
 
-## Interview Talking Points
-- "I chose IsolationForest because it handles high-dimensional outliers without labeled data"
-- "Signal correlation reduces false positives by requiring multiple weak indicators"
-- "Password spray is harder to detect than brute force because per-user attempt counts stay low"
-- "This mirrors how SIEM correlation rules work in production SOCs"
+## References
+- [MITRE T1110](https://attack.mitre.org/techniques/T1110/)
+
+---
+Part of the [Security Tools Portfolio](../README.md). Run the test suite with `python -m pytest tests`.

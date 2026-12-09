@@ -1,32 +1,43 @@
-# 🔑 RSA Key Pair Generator
+# RSA Key Generator & Weak-Key Auditor
 
-> **Public-key cryptography fundamentals — generate, export, and analyze RSA keys**
+> `rsa-keygen/rsa_keygen.py` - Updated in v2
 
-## What It Does
+## Problem
+RSA is simple maths but unsafe key generation (predictable RNG, close primes, shared primes) has broken real deployments.
 
-Generates RSA public/private key pairs with configurable sizes (1024-4096 bits),
-exports in PEM format, and provides security strength analysis.
+## Threat model
+Factoring weak keys: ROCA (CVE-2017-15361), Fermat on close primes (CVE-2022-26320), shared primes from low boot entropy.
 
-## Features
-
-| Feature | Description |
-|---------|-------------|
-| Key sizes | 1024, 2048, 3072, 4096 bits |
-| PEM export | Standard PKCS#1 format |
-| Component view | Display n, e, d, p, q values |
-| Strength analysis | Security level and recommendations |
-| Fingerprint | SHA-256 key fingerprint |
+## What it does
+- `secrets` CSPRNG primes, sieve + Miller-Rabin; FIPS 186-5 constraints; d via Carmichael lambda
+- CRT private operation, RSASSA-PSS self-test
+- PKCS#1 private (0600), SPKI public, OpenSSH public key with ssh-keygen-identical SHA256 fingerprint
+- `--audit`: ROCA fingerprint, Fermat, pairwise GCD, trial division, size and exponent checks
+- Post-quantum guidance (NIST IR 8547)
 
 ## Usage
-
 ```bash
-python rsa_keygen.py --bits 2048
-python rsa_keygen.py --bits 4096 --output-dir ./keys
-python rsa_keygen.py --bits 2048 --view-components
+python rsa_keygen.py --bits 3072
+python rsa_keygen.py --bits 4096 --output-dir ./keys --comment me@host
+python rsa_keygen.py --audit keys/*.pub server.pem
 ```
 
-## Limitations
+## How detection works
+- Verified against `ssh-keygen -lf` and `openssl rsa -check`.
 
-- Pure-Python: slower than OpenSSL for large keys
-- 1024-bit keys are insecure — educational only
-- Not side-channel resistant
+## Output and exit codes
+Human-readable report on stdout; `--output-json` where listed in `--help`. Exit codes: `1` when audit finds a weak key.
+
+## What changed in v2
+- v1 used `random` (Mersenne Twister). Rewritten with CSPRNG, standards-compliant output and auditing.
+
+## Limitations
+- Pure Python, not constant-time; use `ssh-keygen -t ed25519` or `cryptography` in production.
+- Private keys are written unencrypted.
+
+## References
+- [FIPS 186-5](https://csrc.nist.gov/pubs/fips/186-5/final)
+- [NIST IR 8547](https://csrc.nist.gov/pubs/ir/8547/ipd)
+
+---
+Part of the [Security Tools Portfolio](../README.md). Run the test suite with `python -m pytest tests`.

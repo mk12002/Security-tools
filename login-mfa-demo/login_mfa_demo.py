@@ -1,46 +1,57 @@
 """
-Login System with MFA (Multi-Factor Authentication) Demo
+Login System with MFA -- Reference Implementation (v2)
 ======================================================
-A comprehensive CLI/Flask demo implementing user registration, login,
-password hashing, and TOTP-based multi-factor authentication.
+A small but *correct* password + TOTP login system: registration, login,
+MFA enrolment with confirmation, recovery codes, sessions and lockout.
 
 Why this tool exists (security reasoning):
-  Authentication is the gateway to every application. Understanding password
-  hashing (bcrypt/PBKDF2), session management, and MFA (especially TOTP)
-  is fundamental. TOTP (RFC 6238) generates time-based one-time passwords
-  using a shared secret  -- the same algorithm used by Google Authenticator,
-  Authy, and Microsoft Authenticator.
+  Most real auth bugs are not in the crypto, they are in the glue: OTP
+  attempts that don't count toward lockout (6 digits = 1M guesses), TOTP
+  codes that can be replayed within their 30-90 s window, login responses
+  that leak which usernames exist (message *or* timing), MFA switched on
+  before the user proved they saved the secret, plaintext session tokens
+  in the DB, and Flask's debug=True (remote code execution via the Werkzeug
+  console). v1 of this demo had every one of those; v2 shows the fixes.
 
 Features:
-  - User registration with password policy enforcement
-  - Password hashing with PBKDF2-HMAC-SHA256 (150k iterations)
-  - TOTP (Time-based One-Time Password) implementation from scratch
-  - MFA setup with base32 secret + provisioning URI
-  - Login with password + OTP verification
-  - Session token generation and management
-  - Account lockout after failed attempts
-  - Password policy checks
-  - Flask web interface (optional, if Flask installed)
-  - Pure CLI mode (no dependencies)
+  - Self-describing password hashes: scrypt (N=2^17,r=8,p=1, OWASP) by default,
+    PBKDF2-SHA256 600k, Argon2id if `argon2-cffi` is installed; transparent
+    rehash-on-login when parameters are outdated (v1 hashes are migrated)
+  - Optional server-side pepper (AUTH_PEPPER env var, HMAC before hashing)
+  - NIST SP 800-63B-4 password policy: length (15+ single-factor), blocklist,
+    context words; NO composition rules; Unicode NFKC normalisation
+  - Username-enumeration resistance: identical message + dummy hash for unknown users
+  - TOTP (RFC 6238) with +-1 step drift, REPLAY PROTECTION (last used step stored)
+  - MFA enrolment is two-step (setup -> confirm with a valid code), then 10
+    single-use recovery codes are issued (stored hashed)
+  - Lockout counts BOTH password and OTP failures
+  - TOTP secrets encrypted at rest (HMAC-CTR + HMAC tag, key from AUTH_ENC_KEY
+    or a 0600 key file next to the DB)
+  - Sessions: only SHA-256(token) is stored; absolute + idle timeout; logout revokes
+  - Auth event log (for SIEM-style review)
+  - Optional Flask API bound to 127.0.0.1 with debug OFF and secure cookies
 
 Usage:
-  # CLI mode (no dependencies)
-  python login_mfa_demo.py --mode register --username alice --password "Str0ng!Pass"
-  python login_mfa_demo.py --mode setup-mfa --username alice --password "Str0ng!Pass"
-  python login_mfa_demo.py --mode login --username alice --password "Str0ng!Pass" --otp 123456
-  python login_mfa_demo.py --mode verify-otp --secret JBSWY3DPEHPK3PXP
-  python login_mfa_demo.py --mode demo  # Run full demo scenario
-
-  # Flask web mode (requires: pip install flask)
-  python login_mfa_demo.py --mode web --port 5000
+  python login_mfa_demo.py --mode demo
+  python login_mfa_demo.py --mode register  --username alice          (password via prompt)
+  python login_mfa_demo.py --mode setup-mfa --username alice
+  python login_mfa_demo.py --mode confirm-mfa --username alice --otp 123456
+  python login_mfa_demo.py --mode login --username alice --otp 123456
+  python login_mfa_demo.py --mode login --username alice --recovery-code abcd-efgh-ijkl
+  python login_mfa_demo.py --mode whoami --token <session-token>
+  python login_mfa_demo.py --mode logout --token <session-token>
+  python login_mfa_demo.py --mode events
+  python login_mfa_demo.py --mode web --port 5000        (requires Flask)
 
 Limitations:
-  - SQLite database; not for production scale
-  - CLI --password is visible in process list; use getpass in production
-  - TOTP secret stored encrypted but key derivation is session-based
-  - No OAuth/OIDC integration
-  - No JWT implementation (separate tool would be needed)
-  - Flask mode requires pip install flask
+  - SQLite, single process; lockout is per-account only (no per-IP/global
+    throttling -- combine with a rate limiter / WAF in real systems)
+  - Account lockout itself enables a DoS on known usernames; production systems
+    prefer progressive delays + risk signals
+  - The at-rest encryption is a teaching construction; use a KMS/HSM-held key
+    and a vetted AEAD (AES-GCM / ChaCha20-Poly1305) in production
+  - TOTP is phishable (real-time relay); passkeys/WebAuthn are phishing-resistant
+    and are what NIST 800-63B-4 and CISA recommend for high-value accounts
 """
 
 from __future__ import annotations
@@ -54,594 +65,661 @@ import os
 import secrets
 import sqlite3
 import struct
+import sys
 import time
-from dataclasses import dataclass, asdict
-from datetime import datetime
+import unicodedata
+from dataclasses import asdict, dataclass, field
 from getpass import getpass
 from typing import Dict, List, Optional, Tuple
 from urllib.parse import quote
 
-
 # ---------------------------------------------------------------------------
-# Constants
+# Parameters
 # ---------------------------------------------------------------------------
-PBKDF2_ITERATIONS = 150_000
-SALT_SIZE = 32
-TOKEN_SIZE = 32
+SCRYPT_LN, SCRYPT_R, SCRYPT_P = 17, 8, 1          # OWASP Password Storage Cheat Sheet
+PBKDF2_ITERS = 600_000                              # OWASP for PBKDF2-HMAC-SHA256
+MIN_LEN_SINGLE_FACTOR = 15                          # NIST SP 800-63B-4 s3.1.1.2
+MIN_LEN_WITH_MFA = 8
+MAX_LEN = 128
 LOCKOUT_THRESHOLD = 5
-LOCKOUT_DURATION = 300  # 5 minutes
-TOTP_DIGITS = 6
-TOTP_PERIOD = 30
-TOTP_WINDOW = 1  # Accept ±1 time step
+LOCKOUT_SECONDS = 300
+TOTP_DIGITS, TOTP_PERIOD, TOTP_WINDOW = 6, 30, 1
+SESSION_ABSOLUTE = 8 * 3600
+SESSION_IDLE = 30 * 60
+RECOVERY_CODES = 10
+
+COMMON_PASSWORDS = {
+    "password", "123456", "123456789", "12345678", "qwerty", "abc123", "password1",
+    "111111", "iloveyou", "admin", "welcome", "letmein", "monkey", "dragon",
+    "football", "baseball", "sunshine", "princess", "trustno1", "passw0rd",
+    "qwertyuiop", "1q2w3e4r", "zaq12wsx", "superman", "master", "hello123",
+    "password123", "changeme", "p@ssw0rd", "qwerty123", "welcome1", "admin123",
+    "correcthorsebatterystaple", "passwordpassword", "123456789012345",
+}
 
 
 # ---------------------------------------------------------------------------
-# Data models
+# Password hashing (self-describing, upgradeable)
+# ---------------------------------------------------------------------------
+def _b64(b: bytes) -> str:
+    return base64.b64encode(b).decode().rstrip("=")
+
+
+def _unb64(s: str) -> bytes:
+    return base64.b64decode(s + "=" * (-len(s) % 4))
+
+
+def _prepare(password: str) -> bytes:
+    """NFKC-normalise (NIST 800-63B-4) and apply optional pepper."""
+    pw = unicodedata.normalize("NFKC", password).encode("utf-8")
+    pepper = os.environ.get("AUTH_PEPPER")
+    if pepper:
+        # Why: a pepper kept outside the DB means a DB-only leak can't be cracked offline.
+        pw = hmac.new(pepper.encode(), pw, hashlib.sha256).digest()
+    return pw
+
+
+try:  # optional
+    from argon2 import PasswordHasher as _Argon2  # type: ignore
+    from argon2.exceptions import VerifyMismatchError as _A2Mismatch  # type: ignore
+    _argon2 = _Argon2()   # library defaults follow RFC 9106 recommendations
+except ImportError:      # pragma: no cover
+    _argon2 = None
+
+
+def hash_password(password: str, algo: str = "scrypt") -> str:
+    pw = _prepare(password)
+    if algo == "argon2id" and _argon2:
+        return _argon2.hash(pw)
+    salt = secrets.token_bytes(16)
+    if algo == "pbkdf2":
+        dk = hashlib.pbkdf2_hmac("sha256", pw, salt, PBKDF2_ITERS)
+        return f"$pbkdf2-sha256${PBKDF2_ITERS}${_b64(salt)}${_b64(dk)}"
+    dk = hashlib.scrypt(pw, salt=salt, n=1 << SCRYPT_LN, r=SCRYPT_R, p=SCRYPT_P,
+                        maxmem=256 * 1024 * 1024, dklen=32)
+    return f"$scrypt$ln={SCRYPT_LN},r={SCRYPT_R},p={SCRYPT_P}${_b64(salt)}${_b64(dk)}"
+
+
+def verify_password(password: str, stored: str) -> Tuple[bool, bool]:
+    """Return (ok, needs_rehash)."""
+    pw = _prepare(password)
+    try:
+        if stored.startswith("$argon2"):
+            if not _argon2:
+                return False, False
+            try:
+                _argon2.verify(stored, pw)
+                return True, _argon2.check_needs_rehash(stored)
+            except _A2Mismatch:
+                return False, False
+        _, scheme, params, salt_s, dk_s = stored.split("$")
+        salt, dk = _unb64(salt_s), _unb64(dk_s)
+        if scheme == "scrypt":
+            p = dict(kv.split("=") for kv in params.split(","))
+            calc = hashlib.scrypt(pw, salt=salt, n=1 << int(p["ln"]), r=int(p["r"]), p=int(p["p"]),
+                                  maxmem=256 * 1024 * 1024, dklen=len(dk))
+            weak = int(p["ln"]) < SCRYPT_LN
+        elif scheme == "pbkdf2-sha256":
+            calc = hashlib.pbkdf2_hmac("sha256", pw, salt, int(params), len(dk))
+            weak = int(params) < PBKDF2_ITERS
+        elif scheme == "pbkdf2-sha256-legacy-hex":   # v1 rows (hex salt, no NFKC/pepper)
+            raw = password.encode("utf-8")
+            calc = hashlib.pbkdf2_hmac("sha256", raw, bytes.fromhex(salt_s), int(params), 32)
+            dk, weak = bytes.fromhex(dk_s), True
+        else:
+            return False, False
+        return hmac.compare_digest(calc, dk), weak
+    except (ValueError, KeyError):
+        return False, False
+
+
+# Why: verifying a dummy hash for unknown usernames makes response time the
+# same as for real users, so timing can't be used to enumerate accounts.
+_DUMMY_HASH = None
+
+
+def _dummy_verify(password: str) -> None:
+    global _DUMMY_HASH
+    if _DUMMY_HASH is None:
+        _DUMMY_HASH = hash_password("dummy-password-for-timing")
+    verify_password(password, _DUMMY_HASH)
+
+
+# ---------------------------------------------------------------------------
+# Password policy (NIST SP 800-63B-4)
+# ---------------------------------------------------------------------------
+def check_password_policy(password: str, username: str = "", mfa: bool = False) -> List[str]:
+    """Return list of violations (empty == acceptable). No composition rules:
+    800-63B-4 says verifiers SHALL NOT impose them -- they push users to
+    predictable patterns like 'Password1!' without adding real entropy."""
+    pw = unicodedata.normalize("NFKC", password)
+    errs = []
+    minimum = MIN_LEN_WITH_MFA if mfa else MIN_LEN_SINGLE_FACTOR
+    if len(pw) < minimum:
+        errs.append(f"Too short: {len(pw)} < {minimum} characters"
+                    + ("" if mfa else " (8 allowed only when MFA is enabled)"))
+    if len(pw) > MAX_LEN:
+        errs.append(f"Too long (max {MAX_LEN})")
+    low = pw.lower()
+    if low in COMMON_PASSWORDS or low.rstrip("0123456789!") in COMMON_PASSWORDS:
+        errs.append("Appears in a list of commonly used / breached passwords")
+    if username and len(username) >= 3 and username.lower() in low:
+        errs.append("Contains the username (context-specific word)")
+    if len(set(pw)) <= 2 and len(pw) > 3:
+        errs.append("Repetitive characters")
+    if low in ("abcdefghijklmnopqrstuvwxyz"[:len(low)], "0123456789012345678901"[:len(low)]):
+        errs.append("Sequential characters")
+    return errs
+
+
+# ---------------------------------------------------------------------------
+# TOTP (RFC 6238 / RFC 4226)
+# ---------------------------------------------------------------------------
+def hotp(key: bytes, counter: int, digits: int = TOTP_DIGITS) -> str:
+    mac = hmac.new(key, struct.pack(">Q", counter), hashlib.sha1).digest()
+    off = mac[-1] & 0x0F
+    code = (struct.unpack(">I", mac[off:off + 4])[0] & 0x7FFFFFFF) % (10 ** digits)
+    return str(code).zfill(digits)
+
+
+def _b32key(secret_b32: str) -> bytes:
+    return base64.b32decode(secret_b32 + "=" * (-len(secret_b32) % 8), casefold=True)
+
+
+def current_step(now: Optional[float] = None) -> int:
+    return int(now if now is not None else time.time()) // TOTP_PERIOD
+
+
+def get_totp(secret_b32: str, step: Optional[int] = None) -> str:
+    return hotp(_b32key(secret_b32), current_step() if step is None else step)
+
+
+def match_totp(secret_b32: str, otp: str, last_step: int = -1) -> Optional[int]:
+    """Return the matched time step, or None. Steps <= last_step are rejected
+    (replay protection, RFC 6238 s5.2). Every candidate is compared to keep timing flat."""
+    if not (otp.isdigit() and len(otp) == TOTP_DIGITS):
+        return None
+    now, found = current_step(), None
+    for s in range(now - TOTP_WINDOW, now + TOTP_WINDOW + 1):
+        if hmac.compare_digest(get_totp(secret_b32, s), otp) and s > last_step:
+            found = s
+    return found
+
+
+def totp_uri(secret: str, username: str, issuer: str = "SecurityTools") -> str:
+    return (f"otpauth://totp/{quote(issuer)}:{quote(username)}?secret={secret}"
+            f"&issuer={quote(issuer)}&algorithm=SHA1&digits={TOTP_DIGITS}&period={TOTP_PERIOD}")
+
+
+# ---------------------------------------------------------------------------
+# At-rest encryption for TOTP secrets (teaching construction, see Limitations)
+# ---------------------------------------------------------------------------
+class SecretBox:
+    def __init__(self, key: bytes):
+        self.enc_key = hmac.new(key, b"enc", hashlib.sha256).digest()
+        self.mac_key = hmac.new(key, b"mac", hashlib.sha256).digest()   # Why: never reuse a key for two jobs
+
+    def _stream(self, nonce: bytes, n: int) -> bytes:
+        out = b""
+        ctr = 0
+        while len(out) < n:
+            out += hmac.new(self.enc_key, nonce + struct.pack(">Q", ctr), hashlib.sha256).digest()
+            ctr += 1
+        return out[:n]
+
+    def seal(self, plaintext: str, aad: str) -> str:
+        nonce = secrets.token_bytes(16)
+        pt = plaintext.encode()
+        ct = bytes(a ^ b for a, b in zip(pt, self._stream(nonce, len(pt))))
+        tag = hmac.new(self.mac_key, aad.encode() + b"\x00" + nonce + ct, hashlib.sha256).digest()
+        return "v1:" + _b64(nonce + ct + tag)
+
+    def open(self, token: str, aad: str) -> str:
+        raw = _unb64(token.split(":", 1)[1])
+        nonce, ct, tag = raw[:16], raw[16:-32], raw[-32:]
+        exp = hmac.new(self.mac_key, aad.encode() + b"\x00" + nonce + ct, hashlib.sha256).digest()
+        if not hmac.compare_digest(tag, exp):
+            raise ValueError("TOTP secret failed integrity check (tampered or wrong key)")
+        return bytes(a ^ b for a, b in zip(ct, self._stream(nonce, len(ct)))).decode()
+
+
+def load_key(db_path: str) -> bytes:
+    env = os.environ.get("AUTH_ENC_KEY")
+    if env:
+        return hashlib.sha256(env.encode()).digest()
+    if db_path == ":memory:":
+        return secrets.token_bytes(32)
+    kp = db_path + ".key"
+    if not os.path.exists(kp):
+        fd = os.open(kp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "wb") as f:
+            f.write(secrets.token_bytes(32))
+    with open(kp, "rb") as f:
+        return f.read()
+
+
+def _sha256(s: str) -> str:
+    return hashlib.sha256(s.encode()).hexdigest()
+
+
+# ---------------------------------------------------------------------------
+# Auth service
 # ---------------------------------------------------------------------------
 @dataclass
 class AuthResult:
     success: bool
-    username: str
     action: str
     message: str
+    username: str = ""
     session_token: Optional[str] = None
     mfa_secret: Optional[str] = None
     mfa_uri: Optional[str] = None
-    current_otp: Optional[str] = None
-    details: Optional[dict] = None
+    recovery_codes: List[str] = field(default_factory=list)
+    warnings: List[str] = field(default_factory=list)
 
 
-# ---------------------------------------------------------------------------
-# Password hashing
-# ---------------------------------------------------------------------------
-
-def hash_password(password: str, salt: Optional[bytes] = None) -> Tuple[str, str]:
-    """
-    Hash password with PBKDF2-HMAC-SHA256.
-    Returns (hash_hex, salt_hex).
-    Why PBKDF2: Slow hash function that makes brute-force expensive.
-    150k iterations takes ~100ms on modern hardware.
-    """
-    if salt is None:
-        salt = os.urandom(SALT_SIZE)
-    pw_hash = hashlib.pbkdf2_hmac(
-        'sha256', password.encode('utf-8'),
-        salt, PBKDF2_ITERATIONS, dklen=32,
-    )
-    return pw_hash.hex(), salt.hex()
+GENERIC_FAIL = "Invalid username or password"
 
 
-def verify_password(password: str, stored_hash: str, salt_hex: str) -> bool:
-    """Verify password against stored hash."""
-    salt = bytes.fromhex(salt_hex)
-    computed, _ = hash_password(password, salt)
-    return hmac.compare_digest(computed, stored_hash)
+class AuthService:
+    def __init__(self, db_path: str = ":memory:", hash_algo: str = "scrypt"):
+        self.db = sqlite3.connect(db_path, check_same_thread=False)
+        self.box = SecretBox(load_key(db_path))
+        self.algo = hash_algo
+        self._schema()
+        _dummy_verify("warm-up")   # build the dummy hash now so the first unknown-user login isn't slower
 
-
-# ---------------------------------------------------------------------------
-# TOTP (Time-based One-Time Password)  -- RFC 6238
-# ---------------------------------------------------------------------------
-
-def _hotp(secret: bytes, counter: int, digits: int = 6) -> str:
-    """
-    HMAC-based One-Time Password (RFC 4226).
-    Why: Core building block of TOTP. Uses HMAC-SHA1 with a counter value
-    to generate a deterministic OTP from a shared secret.
-    """
-    # HMAC-SHA1(secret, counter)
-    counter_bytes = struct.pack(">Q", counter)
-    hmac_digest = hmac.new(secret, counter_bytes, hashlib.sha1).digest()
-
-    # Dynamic truncation
-    offset = hmac_digest[-1] & 0x0F
-    code = struct.unpack(">I", hmac_digest[offset:offset + 4])[0]
-    code &= 0x7FFFFFFF  # Remove sign bit
-
-    # Truncate to desired digits
-    otp = code % (10 ** digits)
-    return str(otp).zfill(digits)
-
-
-def generate_totp_secret(length: int = 20) -> str:
-    """Generate a random TOTP secret (base32-encoded)."""
-    raw = os.urandom(length)
-    return base64.b32encode(raw).decode('ascii').rstrip('=')
-
-
-def get_totp(secret_b32: str, time_step: int = 0) -> str:
-    """
-    Generate current TOTP code.
-    Why TOTP: Time-based OTP changes every 30 seconds, so stolen codes
-    are useless after the time window expires.
-    """
-    # Decode base32 secret (add padding if needed)
-    padded = secret_b32 + '=' * (-len(secret_b32) % 8)
-    secret_bytes = base64.b32decode(padded, casefold=True)
-
-    # Current time step
-    counter = int(time.time()) // TOTP_PERIOD + time_step
-
-    return _hotp(secret_bytes, counter, TOTP_DIGITS)
-
-
-def verify_totp(secret_b32: str, otp: str, window: int = TOTP_WINDOW) -> bool:
-    """
-    Verify TOTP code with time window tolerance.
-    Why window: Clock drift between server and authenticator app means
-    we accept codes from adjacent time steps.
-    """
-    for step in range(-window, window + 1):
-        expected = get_totp(secret_b32, step)
-        if hmac.compare_digest(expected, otp):
-            return True
-    return False
-
-
-def get_totp_uri(secret: str, username: str, issuer: str = "SecurityTools") -> str:
-    """
-    Generate otpauth:// URI for QR code generation.
-    This URI is what Google Authenticator scans.
-    """
-    return f"otpauth://totp/{quote(issuer)}:{quote(username)}?secret={secret}&issuer={quote(issuer)}&digits={TOTP_DIGITS}&period={TOTP_PERIOD}"
-
-
-# ---------------------------------------------------------------------------
-# Password policy
-# ---------------------------------------------------------------------------
-
-def check_password_policy(password: str) -> List[str]:
-    """
-    Enforce password policy rules.
-    Why: Strong password policy is the first line of defense.
-    """
-    issues = []
-
-    if len(password) < 8:
-        issues.append("Too short (minimum 8 characters)")
-    if len(password) < 12:
-        issues.append("Consider 12+ characters for better security")
-    if not any(c.isupper() for c in password):
-        issues.append("Missing uppercase letter")
-    if not any(c.islower() for c in password):
-        issues.append("Missing lowercase letter")
-    if not any(c.isdigit() for c in password):
-        issues.append("Missing digit")
-    if not any(not c.isalnum() for c in password):
-        issues.append("Missing special character")
-
-    # Common password check
-    common = {"password", "123456", "qwerty", "admin", "letmein", "welcome"}
-    if password.lower() in common:
-        issues.append("Password is in common password list")
-
-    return issues
-
-
-# ---------------------------------------------------------------------------
-# User database
-# ---------------------------------------------------------------------------
-
-class AuthDB:
-    """SQLite-backed user authentication database."""
-
-    def __init__(self, db_path: str = ":memory:"):
-        self.conn = sqlite3.connect(db_path)
-        self._init_db()
-
-    def _init_db(self):
-        cursor = self.conn.cursor()
-        cursor.execute("""
+    # -- schema / migration ---------------------------------------------------
+    def _schema(self) -> None:
+        c = self.db
+        cols = [r[1] for r in c.execute("PRAGMA table_info(users)")]
+        legacy = "salt" in cols
+        if legacy:
+            c.execute("ALTER TABLE users RENAME TO users_v1")
+            c.execute("DROP TABLE IF EXISTS sessions")
+        c.executescript("""
             CREATE TABLE IF NOT EXISTS users (
-                username TEXT PRIMARY KEY,
-                password_hash TEXT NOT NULL,
-                salt TEXT NOT NULL,
-                mfa_secret TEXT,
-                mfa_enabled INTEGER DEFAULT 0,
-                failed_attempts INTEGER DEFAULT 0,
-                locked_until TEXT,
-                created_at TEXT NOT NULL,
-                last_login TEXT
-            )
-        """)
-        cursor.execute("""
+                username TEXT PRIMARY KEY, password_hash TEXT NOT NULL,
+                mfa_secret_enc TEXT, mfa_pending_enc TEXT, mfa_enabled INTEGER DEFAULT 0,
+                totp_last_step INTEGER DEFAULT -1, failed_attempts INTEGER DEFAULT 0,
+                locked_until REAL DEFAULT 0, created_at REAL NOT NULL, last_login REAL);
+            CREATE TABLE IF NOT EXISTS recovery_codes (
+                username TEXT NOT NULL, code_hash TEXT NOT NULL, used_at REAL);
             CREATE TABLE IF NOT EXISTS sessions (
-                token TEXT PRIMARY KEY,
-                username TEXT NOT NULL,
-                created_at TEXT NOT NULL,
-                expires_at TEXT NOT NULL,
-                FOREIGN KEY (username) REFERENCES users(username)
-            )
+                token_hash TEXT PRIMARY KEY, username TEXT NOT NULL,
+                created_at REAL NOT NULL, last_seen REAL NOT NULL, revoked INTEGER DEFAULT 0);
+            CREATE TABLE IF NOT EXISTS events (
+                ts REAL NOT NULL, username TEXT, event TEXT NOT NULL, detail TEXT);
         """)
-        self.conn.commit()
+        if legacy:
+            # v1 stored hex PBKDF2 + plaintext TOTP secret; wrap the hash so it is
+            # verified once and upgraded, and encrypt the secret.
+            for u, h, salt, sec, en, created in c.execute(
+                    "SELECT username,password_hash,salt,mfa_secret,mfa_enabled,created_at FROM users_v1").fetchall():
+                wrapped = f"$pbkdf2-sha256-legacy-hex$150000${salt}${h}"
+                enc = self.box.seal(sec, "totp:" + u) if sec else None
+                c.execute("INSERT OR IGNORE INTO users(username,password_hash,mfa_secret_enc,mfa_enabled,created_at)"
+                          " VALUES(?,?,?,?,?)", (u, wrapped, enc, en, time.time()))
+            c.execute("DROP TABLE users_v1")
+        c.commit()
 
+    def _event(self, user: str, event: str, detail: str = "") -> None:
+        self.db.execute("INSERT INTO events VALUES (?,?,?,?)", (time.time(), user, event, detail))
+        self.db.commit()
+
+    def _row(self, username: str) -> Optional[sqlite3.Row]:
+        self.db.row_factory = sqlite3.Row
+        return self.db.execute("SELECT * FROM users WHERE username=?", (username,)).fetchone()
+
+    def _fail(self, username: str, reason: str) -> Optional[str]:
+        """Record a failure (password OR otp). Returns lock message if now locked."""
+        row = self._row(username)
+        n = row["failed_attempts"] + 1
+        lock = time.time() + LOCKOUT_SECONDS if n >= LOCKOUT_THRESHOLD else 0
+        self.db.execute("UPDATE users SET failed_attempts=?, locked_until=? WHERE username=?",
+                        (n, lock, username))
+        self.db.commit()
+        self._event(username, "login_fail", reason)
+        if lock:
+            self._event(username, "account_locked", f"{n} consecutive failures")
+        return None
+
+    # -- operations ------------------------------------------------------------
     def register(self, username: str, password: str) -> AuthResult:
-        """Register a new user."""
-        # Check policy
-        policy_issues = check_password_policy(password)
-        if any("Too short" in i for i in policy_issues):
-            return AuthResult(
-                success=False, username=username, action="register",
-                message=f"Password policy violation: {'; '.join(policy_issues)}",
-            )
+        username = unicodedata.normalize("NFKC", username).strip().lower()
+        errs = check_password_policy(password, username)
+        if errs:
+            return AuthResult(False, "register", "Password rejected: " + "; ".join(errs), username)
+        if self._row(username):
+            # Why generic: registration is another enumeration oracle. Real systems
+            # send "if this address is new, check your email" instead.
+            return AuthResult(False, "register", "Registration could not be completed", username)
+        self.db.execute("INSERT INTO users(username,password_hash,created_at) VALUES(?,?,?)",
+                        (username, hash_password(password, self.algo), time.time()))
+        self.db.commit()
+        self._event(username, "register")
+        return AuthResult(True, "register", "Registration successful", username)
 
-        # Check if user exists
-        cursor = self.conn.cursor()
-        cursor.execute("SELECT username FROM users WHERE username=?", (username,))
-        if cursor.fetchone():
-            return AuthResult(
-                success=False, username=username, action="register",
-                message="Username already exists",
-            )
-
-        # Hash and store
-        pw_hash, salt = hash_password(password)
-        now = datetime.now().isoformat()
-
-        cursor.execute("""
-            INSERT INTO users (username, password_hash, salt, created_at)
-            VALUES (?, ?, ?, ?)
-        """, (username, pw_hash, salt, now))
-        self.conn.commit()
-
-        return AuthResult(
-            success=True, username=username, action="register",
-            message="Registration successful",
-            details={"policy_warnings": policy_issues} if policy_issues else None,
-        )
+    def _check_password(self, username: str, password: str) -> Tuple[Optional[sqlite3.Row], Optional[str]]:
+        row = self._row(username)
+        if not row:
+            _dummy_verify(password)
+            return None, GENERIC_FAIL
+        if row["locked_until"] and time.time() < row["locked_until"]:
+            _dummy_verify(password)
+            self._event(username, "login_blocked", "locked")
+            return None, "Account temporarily locked. Try again later."
+        ok, rehash = verify_password(password, row["password_hash"])
+        if not ok:
+            self._fail(username, "password")
+            return None, GENERIC_FAIL
+        if rehash:
+            self.db.execute("UPDATE users SET password_hash=? WHERE username=?",
+                            (hash_password(password, self.algo), username))
+            self.db.commit()
+            self._event(username, "password_rehashed", f"upgraded to {self.algo}")
+        return row, None
 
     def setup_mfa(self, username: str, password: str) -> AuthResult:
-        """Enable MFA for a user (requires password verification first)."""
-        cursor = self.conn.cursor()
-        cursor.execute(
-            "SELECT password_hash, salt FROM users WHERE username=?",
-            (username,),
-        )
-        row = cursor.fetchone()
+        username = username.strip().lower()
+        row, err = self._check_password(username, password)
         if not row:
-            return AuthResult(
-                success=False, username=username, action="setup-mfa",
-                message="User not found",
-            )
+            return AuthResult(False, "setup-mfa", err or GENERIC_FAIL, username)
+        secret = base64.b32encode(secrets.token_bytes(20)).decode().rstrip("=")
+        self.db.execute("UPDATE users SET mfa_pending_enc=? WHERE username=?",
+                        (self.box.seal(secret, "totp:" + username), username))
+        self.db.commit()
+        self._event(username, "mfa_setup_started")
+        return AuthResult(True, "setup-mfa",
+                          "Scan the URI / enter the secret in your authenticator, then run confirm-mfa with a code",
+                          username, mfa_secret=secret, mfa_uri=totp_uri(secret, username))
 
-        if not verify_password(password, row[0], row[1]):
-            return AuthResult(
-                success=False, username=username, action="setup-mfa",
-                message="Invalid password",
-            )
+    def confirm_mfa(self, username: str, otp: str) -> AuthResult:
+        """Why two-step: enabling MFA before the user proves possession of the
+        secret locks people out when the QR scan silently failed."""
+        username = username.strip().lower()
+        row = self._row(username)
+        if not row or not row["mfa_pending_enc"]:
+            return AuthResult(False, "confirm-mfa", "No pending MFA enrolment", username)
+        secret = self.box.open(row["mfa_pending_enc"], "totp:" + username)
+        step = match_totp(secret, otp)
+        if step is None:
+            return AuthResult(False, "confirm-mfa", "Code did not match; check device clock and retry", username)
+        codes = ["-".join(secrets.token_hex(2) for _ in range(3)) for _ in range(RECOVERY_CODES)]
+        self.db.execute("DELETE FROM recovery_codes WHERE username=?", (username,))
+        self.db.executemany("INSERT INTO recovery_codes(username,code_hash) VALUES(?,?)",
+                            [(username, _sha256(c)) for c in codes])
+        self.db.execute("UPDATE users SET mfa_secret_enc=?, mfa_pending_enc=NULL, mfa_enabled=1, "
+                        "totp_last_step=? WHERE username=?", (row["mfa_pending_enc"], step, username))
+        self.db.execute("UPDATE sessions SET revoked=1 WHERE username=?", (username,))  # security change -> re-auth
+        self.db.commit()
+        self._event(username, "mfa_enabled")
+        return AuthResult(True, "confirm-mfa", "MFA enabled. Store these recovery codes offline; each works once.",
+                          username, recovery_codes=codes)
 
-        # Generate TOTP secret
-        secret = generate_totp_secret()
-        uri = get_totp_uri(secret, username)
-        current_otp = get_totp(secret)
-
-        cursor.execute("""
-            UPDATE users SET mfa_secret=?, mfa_enabled=1
-            WHERE username=?
-        """, (secret, username))
-        self.conn.commit()
-
-        return AuthResult(
-            success=True, username=username, action="setup-mfa",
-            message="MFA enabled successfully",
-            mfa_secret=secret, mfa_uri=uri, current_otp=current_otp,
-        )
-
-    def login(self, username: str, password: str, otp: Optional[str] = None) -> AuthResult:
-        """Authenticate user with password and optional OTP."""
-        cursor = self.conn.cursor()
-        cursor.execute("""
-            SELECT password_hash, salt, mfa_secret, mfa_enabled,
-                   failed_attempts, locked_until
-            FROM users WHERE username=?
-        """, (username,))
-        row = cursor.fetchone()
-
+    def login(self, username: str, password: str, otp: Optional[str] = None,
+              recovery_code: Optional[str] = None) -> AuthResult:
+        username = unicodedata.normalize("NFKC", username).strip().lower()
+        row, err = self._check_password(username, password)
         if not row:
-            return AuthResult(
-                success=False, username=username, action="login",
-                message="Invalid username or password",
-            )
-
-        pw_hash, salt, mfa_secret, mfa_enabled, failed_attempts, locked_until = row
-
-        # Check lockout
-        if locked_until:
-            lock_time = datetime.fromisoformat(locked_until)
-            if datetime.now() < lock_time:
-                remaining = (lock_time - datetime.now()).seconds
-                return AuthResult(
-                    success=False, username=username, action="login",
-                    message=f"Account locked. Try again in {remaining} seconds.",
-                )
+            return AuthResult(False, "login", err or GENERIC_FAIL, username)
+        warnings = []
+        if row["mfa_enabled"]:
+            if recovery_code:
+                h = _sha256(recovery_code.strip().lower())
+                hit = self.db.execute("SELECT rowid FROM recovery_codes WHERE username=? AND code_hash=? "
+                                      "AND used_at IS NULL", (username, h)).fetchone()
+                if not hit:
+                    self._fail(username, "recovery_code")
+                    return AuthResult(False, "login", "Invalid second factor", username)
+                self.db.execute("UPDATE recovery_codes SET used_at=? WHERE rowid=?", (time.time(), hit[0]))
+                left = self.db.execute("SELECT COUNT(*) FROM recovery_codes WHERE username=? AND used_at IS NULL",
+                                       (username,)).fetchone()[0]
+                warnings.append(f"Recovery code used; {left} remaining. Re-enrol MFA if your device is lost.")
+                self._event(username, "recovery_code_used", f"{left} left")
             else:
-                # Reset lockout
-                cursor.execute(
-                    "UPDATE users SET failed_attempts=0, locked_until=NULL WHERE username=?",
-                    (username,),
-                )
+                if not otp:
+                    return AuthResult(False, "login", "Second factor required (--otp or --recovery-code)", username)
+                secret = self.box.open(row["mfa_secret_enc"], "totp:" + username)
+                step = match_totp(secret, otp, row["totp_last_step"])
+                if step is None:
+                    # Why: counts toward lockout. v1 didn't, so 1M codes could be tried
+                    # once the password was known.
+                    replay = match_totp(secret, otp) is not None
+                    self._fail(username, "otp_replay" if replay else "otp")
+                    return AuthResult(False, "login", "Invalid second factor", username)
+                self.db.execute("UPDATE users SET totp_last_step=? WHERE username=?", (step, username))
+        else:
+            warnings.append("MFA is not enabled on this account")
+        token = secrets.token_urlsafe(32)
+        now = time.time()
+        self.db.execute("UPDATE users SET failed_attempts=0, locked_until=0, last_login=? WHERE username=?",
+                        (now, username))
+        self.db.execute("INSERT INTO sessions(token_hash,username,created_at,last_seen) VALUES(?,?,?,?)",
+                        (_sha256(token), username, now, now))
+        self.db.commit()
+        self._event(username, "login_success", "mfa" if row["mfa_enabled"] else "password-only")
+        return AuthResult(True, "login", "Login successful" + (" (MFA verified)" if row["mfa_enabled"] else ""),
+                          username, session_token=token, warnings=warnings)
 
-        # Verify password
-        if not verify_password(password, pw_hash, salt):
-            new_fails = failed_attempts + 1
-            lock_until = None
-            if new_fails >= LOCKOUT_THRESHOLD:
-                lock_until = datetime.fromtimestamp(
-                    time.time() + LOCKOUT_DURATION
-                ).isoformat()
+    def validate_session(self, token: str) -> Optional[str]:
+        h = _sha256(token)
+        r = self.db.execute("SELECT username, created_at, last_seen, revoked FROM sessions WHERE token_hash=?",
+                            (h,)).fetchone()
+        now = time.time()
+        if not r or r[3] or now - r[1] > SESSION_ABSOLUTE or now - r[2] > SESSION_IDLE:
+            return None
+        self.db.execute("UPDATE sessions SET last_seen=? WHERE token_hash=?", (now, h))
+        self.db.commit()
+        return r[0]
 
-            cursor.execute("""
-                UPDATE users SET failed_attempts=?, locked_until=?
-                WHERE username=?
-            """, (new_fails, lock_until, username))
-            self.conn.commit()
+    def logout(self, token: str) -> bool:
+        cur = self.db.execute("UPDATE sessions SET revoked=1 WHERE token_hash=? AND revoked=0", (_sha256(token),))
+        self.db.commit()
+        return cur.rowcount == 1
 
-            msg = "Invalid username or password"
-            if new_fails >= LOCKOUT_THRESHOLD:
-                msg += f"  -- account locked for {LOCKOUT_DURATION // 60} minutes"
-            else:
-                msg += f" ({LOCKOUT_THRESHOLD - new_fails} attempts remaining)"
-
-            return AuthResult(
-                success=False, username=username, action="login",
-                message=msg,
-            )
-
-        # Verify MFA if enabled
-        if mfa_enabled and mfa_secret:
-            if not otp:
-                return AuthResult(
-                    success=False, username=username, action="login",
-                    message="MFA required  -- provide --otp code",
-                )
-            if not verify_totp(mfa_secret, otp):
-                return AuthResult(
-                    success=False, username=username, action="login",
-                    message="Invalid OTP code",
-                )
-
-        # Success  -- create session
-        session_token = secrets.token_hex(TOKEN_SIZE)
-        now = datetime.now().isoformat()
-        expires = datetime.fromtimestamp(time.time() + 3600).isoformat()
-
-        cursor.execute("""
-            UPDATE users SET failed_attempts=0, locked_until=NULL, last_login=?
-            WHERE username=?
-        """, (now, username))
-        cursor.execute("""
-            INSERT INTO sessions (token, username, created_at, expires_at)
-            VALUES (?, ?, ?, ?)
-        """, (session_token, username, now, expires))
-        self.conn.commit()
-
-        return AuthResult(
-            success=True, username=username, action="login",
-            message="Login successful" + (" (MFA verified)" if mfa_enabled else ""),
-            session_token=session_token,
-        )
-
-    def close(self):
-        self.conn.close()
+    def events(self, limit: int = 50) -> List[Tuple]:
+        return self.db.execute("SELECT ts, username, event, detail FROM events ORDER BY ts DESC LIMIT ?",
+                               (limit,)).fetchall()
 
 
 # ---------------------------------------------------------------------------
-# Demo scenario
+# Demo
 # ---------------------------------------------------------------------------
+def run_demo(algo: str) -> None:
+    print("=== Login + MFA reference demo ===\n")
+    s = AuthService(":memory:", algo)
+    pw = "correct-tapir-lantern-87"
 
-def run_demo() -> None:
-    """Run a complete demo scenario showing the full auth flow."""
-    print("=== Login System with MFA  -- Full Demo ===\n")
+    def show(n: str, r: AuthResult) -> None:
+        print(f"  {n:<46} -> {'OK ' if r.success else 'NO '} {r.message}")
+        for w in r.warnings:
+            print(f"  {'':<46}    note: {w}")
 
-    db = AuthDB()
-
-    # Step 1: Register
-    print("  Step 1: Register user 'alice'")
-    result = db.register("alice", "Str0ng!Pass99")
-    print(f"     -> {result.message}")
-    if result.details and result.details.get("policy_warnings"):
-        for w in result.details["policy_warnings"]:
-            print(f"      [!] {w}")
-    print()
-
-    # Step 2: Login without MFA
-    print("  Step 2: Login without MFA")
-    result = db.login("alice", "Str0ng!Pass99")
-    print(f"     -> {result.message}")
-    print(f"    Session: {result.session_token[:16]}..." if result.session_token else "")
-    print()
-
-    # Step 3: Failed login
-    print("  Step 3: Failed login (wrong password)")
-    result = db.login("alice", "WrongPassword")
-    print(f"     -> {result.message}")
-    print()
-
-    # Step 4: Setup MFA
-    print("  Step 4: Enable MFA")
-    result = db.setup_mfa("alice", "Str0ng!Pass99")
-    print(f"     -> {result.message}")
-    print(f"    Secret : {result.mfa_secret}")
-    print(f"    URI    : {result.mfa_uri}")
-    print(f"    Current OTP: {result.current_otp}")
-    print()
-
-    # Step 5: Login with MFA
-    otp = get_totp(result.mfa_secret) if result.mfa_secret else "000000"
-    print(f"  Step 5: Login with MFA (OTP: {otp})")
-    result2 = db.login("alice", "Str0ng!Pass99", otp)
-    print(f"     -> {result2.message}")
-    print(f"    Session: {result2.session_token[:16]}..." if result2.session_token else "")
-    print()
-
-    # Step 6: Login without OTP (should fail)
-    print("  Step 6: Login without OTP (MFA required)")
-    result = db.login("alice", "Str0ng!Pass99")
-    print(f"     -> {result.message}")
-    print()
-
-    # Step 7: Multiple failed attempts (lockout)
-    print("  Step 7: Account lockout demo")
+    show("1. Register with 'Password1!' (composition-rule style)", s.register("alice", "Password1!"))
+    show("2. Register with 25-char passphrase", s.register("alice", pw))
+    t0 = time.perf_counter(); r1 = s.login("alice", "wrong-password"); t1 = time.perf_counter()
+    r2 = s.login("mallory", "wrong-password"); t2 = time.perf_counter()
+    show("3a. Wrong password (real user)", r1)
+    show("3b. Unknown user", r2)
+    print(f"  {'':<46}    timing: {1000*(t1-t0):.0f} ms vs {1000*(t2-t1):.0f} ms (dummy hash keeps these close)")
+    setup = s.setup_mfa("alice", pw)
+    show("4. Start MFA enrolment", setup)
+    show("5. Confirm with a wrong code", s.confirm_mfa("alice", "000000"))
+    conf = s.confirm_mfa("alice", get_totp(setup.mfa_secret))
+    show("6. Confirm with the real code", conf)
+    print(f"  {'':<46}    recovery codes: {', '.join(conf.recovery_codes[:3])}, ...")
+    show("7. Login, password only", s.login("alice", pw))
+    # The confirm step consumed the current step; use the next one to simulate a fresh code.
+    nxt = get_totp(setup.mfa_secret, current_step() + 1)
+    ok = s.login("alice", pw, nxt)
+    show("8. Login with fresh TOTP", ok)
+    show("9. REPLAY the same TOTP", s.login("alice", pw, nxt))
+    show("10. Login with a recovery code", s.login("alice", pw, recovery_code=conf.recovery_codes[0]))
+    show("11. Reuse that recovery code", s.login("alice", pw, recovery_code=conf.recovery_codes[0]))
+    print(f"  12. Session check                              -> {s.validate_session(ok.session_token)}")
+    s.logout(ok.session_token)
+    print(f"  13. Session after logout                       -> {s.validate_session(ok.session_token)}")
+    print("  14. OTP brute force (correct password, guessed codes):")
     for i in range(LOCKOUT_THRESHOLD):
-        result = db.login("alice", "WrongPass")
-        print(f"    Attempt {i+1}: {result.message}")
-    print()
-
-    db.close()
-
-    # Educational section
-    print("  Security Concepts Demonstrated:")
-    print("    1. Password hashing (PBKDF2, 150k iterations)")
-    print("    2. Constant-time comparison (hmac.compare_digest)")
-    print("    3. TOTP (RFC 6238)  -- time-based one-time passwords")
-    print("    4. Account lockout  -- prevents online brute-force")
-    print("    5. Session tokens  -- cryptographic random (secrets module)")
-    print("    6. Password policy  -- minimum complexity requirements")
-    print()
-    print("  TOTP Algorithm Explained:")
-    print("    1. Shared secret established during MFA setup")
-    print("    2. Current time divided into 30-second intervals")
-    print("    3. HMAC-SHA1(secret, time_counter)  -> digest")
-    print("    4. Dynamic truncation  -> 6-digit code")
-    print("    5. Server accepts ±1 time step for clock drift")
-    print()
-    print("  Best Practices:")
-    print("    - Use Argon2id for password hashing in production")
-    print("    - Store MFA secrets encrypted at rest")
-    print("    - Implement recovery codes for MFA")
-    print("    - Use JWT or session cookies for web auth")
-    print("    - Rate-limit login endpoints")
-    print("    - Log all authentication events for SIEM")
+        r = s.login("alice", pw, f"{secrets.randbelow(10**6):06d}")
+        print(f"        guess {i + 1}: {r.message}")
+    r = s.login("alice", pw, get_totp(setup.mfa_secret))
+    print(f"        then even the right code: {r.message}  (lockout counts OTP failures)")
+    print("\n  Auth event log (latest first):")
+    for ts, u, ev, d in s.events(8):
+        print(f"    {time.strftime('%H:%M:%S', time.localtime(ts))}  {u:<8} {ev:<20} {d}")
+    print("\n  Takeaways: phishing-resistant passkeys (WebAuthn) beat TOTP; TOTP beats SMS;")
+    print("  any MFA beats none. Rate-limit by IP as well as by account.")
 
 
 # ---------------------------------------------------------------------------
-# Reporting
+# Web (optional Flask)
 # ---------------------------------------------------------------------------
+def run_web(svc: AuthService, port: int) -> None:
+    try:
+        from flask import Flask, jsonify, request  # type: ignore
+    except ImportError:
+        print("  Flask not installed (pip install flask). Use --mode demo instead.")
+        return
+    app = Flask(__name__)
 
-def print_auth_result(result: AuthResult) -> None:
-    print("=== Login System with MFA ===\n")
+    def body() -> Dict[str, str]:
+        return request.get_json(silent=True) or {}
 
-    status = "OK SUCCESS" if result.success else "FAIL FAILED"
-    print(f"  Status   : {status}")
-    print(f"  Action   : {result.action.upper()}")
-    print(f"  Username : {result.username}")
-    print(f"  Message  : {result.message}")
+    def public(r: AuthResult) -> Dict:
+        d = asdict(r)
+        d.pop("session_token", None)
+        return d
 
-    if result.session_token:
-        print(f"  Session  : {result.session_token[:16]}...")
-    if result.mfa_secret:
-        print(f"\n  MFA Setup:")
-        print(f"    Secret (base32) : {result.mfa_secret}")
-        print(f"    Provisioning URI: {result.mfa_uri}")
-        print(f"    Current OTP     : {result.current_otp}")
-        print(f"    [!] Save this secret in your authenticator app!")
-    if result.details:
-        if result.details.get("policy_warnings"):
-            print(f"\n  Password Policy Warnings:")
-            for w in result.details["policy_warnings"]:
-                print(f"    [!] {w}")
+    @app.post("/register")
+    def _reg():
+        b = body()
+        return jsonify(public(svc.register(b.get("username", ""), b.get("password", ""))))
+
+    @app.post("/login")
+    def _login():
+        b = body()
+        r = svc.login(b.get("username", ""), b.get("password", ""), b.get("otp"), b.get("recovery_code"))
+        resp = jsonify(public(r))
+        resp.headers["Cache-Control"] = "no-store"
+        if r.session_token:
+            # Why: __Host- prefix + HttpOnly + Secure + SameSite keeps the token out of JS and other sites
+            resp.set_cookie("__Host-session", r.session_token, httponly=True, secure=True,
+                            samesite="Lax", path="/")
+        return resp, (200 if r.success else 401)
+
+    @app.post("/mfa/setup")
+    def _setup():
+        b = body()
+        return jsonify(asdict(svc.setup_mfa(b.get("username", ""), b.get("password", ""))))
+
+    @app.post("/mfa/confirm")
+    def _confirm():
+        b = body()
+        return jsonify(asdict(svc.confirm_mfa(b.get("username", ""), b.get("otp", ""))))
+
+    @app.get("/me")
+    def _me():
+        u = svc.validate_session(request.cookies.get("__Host-session", ""))
+        return (jsonify({"user": u}), 200) if u else (jsonify({"error": "unauthenticated"}), 401)
+
+    @app.post("/logout")
+    def _logout():
+        svc.logout(request.cookies.get("__Host-session", ""))
+        resp = jsonify({"ok": True})
+        resp.delete_cookie("__Host-session", path="/", secure=True)
+        return resp
+
+    print(f"  Serving on http://127.0.0.1:{port} (debug OFF; Secure cookies need HTTPS via a reverse proxy)")
+    # Why debug=False: the Werkzeug debugger gives anyone who can reach it a Python shell.
+    app.run(host="127.0.0.1", port=port, debug=False)
 
 
 # ---------------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------------
-
 def main() -> None:
-    parser = argparse.ArgumentParser(
-        description="Login system with MFA  -- registration, login, TOTP",
-    )
-    parser.add_argument("--mode", required=True,
-                        choices=["register", "login", "setup-mfa",
-                                 "verify-otp", "demo", "web"],
-                        help="Operation mode")
-    parser.add_argument("--username", help="Username")
-    parser.add_argument("--password", help="Password")
-    parser.add_argument("--otp", help="TOTP one-time password")
-    parser.add_argument("--secret", help="TOTP secret for verify-otp mode")
-    parser.add_argument("--db", default="auth_demo.db",
-                        help="Database file (default: auth_demo.db)")
-    parser.add_argument("--port", type=int, default=5000,
-                        help="Flask port (default: 5000)")
-    parser.add_argument("--output-json", help="Write JSON report to file")
+    ap = argparse.ArgumentParser(description="Password + TOTP MFA reference implementation")
+    ap.add_argument("--mode", required=True, choices=[
+        "demo", "register", "setup-mfa", "confirm-mfa", "login", "whoami", "logout",
+        "verify-otp", "check-password", "events", "web"])
+    ap.add_argument("--username")
+    ap.add_argument("--password", help="Discouraged (visible in process list); prompted if omitted")
+    ap.add_argument("--otp")
+    ap.add_argument("--recovery-code")
+    ap.add_argument("--token", help="Session token (whoami/logout)")
+    ap.add_argument("--secret", help="Base32 TOTP secret (verify-otp)")
+    ap.add_argument("--db", default="auth_demo.db")
+    ap.add_argument("--hash", default="scrypt", choices=["scrypt", "pbkdf2", "argon2id"])
+    ap.add_argument("--port", type=int, default=5000)
+    ap.add_argument("--output-json")
+    a = ap.parse_args()
 
-    args = parser.parse_args()
-
-    if args.mode == "demo":
-        run_demo()
+    if a.hash == "argon2id" and not _argon2:
+        print("  argon2-cffi not installed; falling back to scrypt")
+        a.hash = "scrypt"
+    if a.mode == "demo":
+        run_demo(a.hash)
         return
-
-    if args.mode == "verify-otp":
-        secret = args.secret
-        if not secret:
-            parser.error("--secret required for verify-otp")
-        current = get_totp(secret)
-        print(f"=== TOTP Verification ===\n")
-        print(f"  Secret      : {secret}")
-        print(f"  Current OTP : {current}")
-        print(f"  Time step   : {int(time.time()) // TOTP_PERIOD}")
-        print(f"  Valid for   : {TOTP_PERIOD - (int(time.time()) % TOTP_PERIOD)} seconds")
-        if args.otp:
-            valid = verify_totp(secret, args.otp)
-            print(f"  Provided OTP: {args.otp}  -> {'OK Valid' if valid else 'FAIL Invalid'}")
+    if a.mode == "verify-otp":
+        if not a.secret:
+            ap.error("--secret required")
+        print(f"  Current OTP : {get_totp(a.secret)}  (valid {TOTP_PERIOD - int(time.time()) % TOTP_PERIOD}s)")
+        if a.otp:
+            print(f"  {a.otp} -> {'valid' if match_totp(a.secret, a.otp) is not None else 'invalid'}")
         return
+    if a.mode == "check-password":
+        pw = a.password or getpass("  Password to check: ")
+        errs = check_password_policy(pw, a.username or "")
+        print("  Acceptable under NIST SP 800-63B-4" if not errs else "\n".join("  - " + e for e in errs))
+        sys.exit(1 if errs else 0)
 
-    if args.mode == "web":
-        try:
-            from flask import Flask, request, jsonify, session
-            app = Flask(__name__)
-            app.secret_key = secrets.token_hex(32)
-            db = AuthDB(args.db)
-
-            @app.route("/register", methods=["POST"])
-            def web_register():
-                data = request.get_json()
-                result = db.register(data["username"], data["password"])
-                return jsonify(asdict(result))
-
-            @app.route("/login", methods=["POST"])
-            def web_login():
-                data = request.get_json()
-                result = db.login(data["username"], data["password"], data.get("otp"))
-                return jsonify(asdict(result))
-
-            @app.route("/setup-mfa", methods=["POST"])
-            def web_setup_mfa():
-                data = request.get_json()
-                result = db.setup_mfa(data["username"], data["password"])
-                return jsonify(asdict(result))
-
-            print(f"  Starting Flask server on port {args.port}...")
-            app.run(port=args.port, debug=True)
-
-        except ImportError:
-            print("  Flask not installed. Install with: pip install flask")
-            print("  Use --mode demo for CLI-only demonstration.")
+    svc = AuthService(a.db, a.hash)
+    if a.mode == "web":
+        run_web(svc, a.port)
         return
-
-    # CLI mode
-    if not args.username:
-        parser.error("--username required")
-    if not args.password:
-        args.password = getpass("  Enter password: ")
-
-    db = AuthDB(args.db)
-
-    if args.mode == "register":
-        result = db.register(args.username, args.password)
-    elif args.mode == "login":
-        result = db.login(args.username, args.password, args.otp)
-    elif args.mode == "setup-mfa":
-        result = db.setup_mfa(args.username, args.password)
+    if a.mode == "events":
+        for ts, u, ev, d in svc.events(100):
+            print(f"  {time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(ts))}  {u or '-':<12} {ev:<20} {d}")
+        return
+    if a.mode in ("whoami", "logout"):
+        if not a.token:
+            ap.error("--token required")
+        if a.mode == "whoami":
+            u = svc.validate_session(a.token)
+            print(f"  Session valid for: {u}" if u else "  Session invalid/expired/revoked")
+        else:
+            print("  Session revoked" if svc.logout(a.token) else "  No such active session")
+        return
+    if not a.username:
+        ap.error("--username required")
+    if a.mode == "confirm-mfa":
+        r = svc.confirm_mfa(a.username, a.otp or input("  Code from authenticator: "))
     else:
-        result = AuthResult(False, args.username, args.mode, "Unknown mode")
+        pw = a.password or getpass("  Password: ")
+        if a.mode == "register":
+            r = svc.register(a.username, pw)
+        elif a.mode == "setup-mfa":
+            r = svc.setup_mfa(a.username, pw)
+        else:
+            r = svc.login(a.username, pw, a.otp, a.recovery_code)
 
-    print_auth_result(result)
-
-    if args.output_json:
-        with open(args.output_json, "w", encoding="utf-8") as f:
-            json.dump(asdict(result), f, indent=2)
-        print(f"\n  JSON report written to {args.output_json}")
-
-    db.close()
+    print(f"\n  [{'OK' if r.success else 'FAILED'}] {r.action}: {r.message}")
+    if r.session_token:
+        print(f"  Session token : {r.session_token}")
+    if r.mfa_secret:
+        print(f"  TOTP secret   : {r.mfa_secret}\n  otpauth URI   : {r.mfa_uri}")
+    for c in r.recovery_codes:
+        print(f"  recovery code : {c}")
+    for w in r.warnings:
+        print(f"  note          : {w}")
+    if a.output_json:
+        d = asdict(r)
+        d["session_token"] = "<redacted>" if d["session_token"] else None
+        with open(a.output_json, "w", encoding="utf-8") as f:
+            json.dump(d, f, indent=2)
+    sys.exit(0 if r.success else 1)
 
 
 if __name__ == "__main__":

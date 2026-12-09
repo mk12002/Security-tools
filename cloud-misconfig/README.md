@@ -1,46 +1,43 @@
 # Cloud Bucket Exposure Checker
 
-## Problem Statement
-Misconfigured cloud storage buckets (AWS S3, GCS, Azure Blob) are one of the most common causes of data breaches. Companies accidentally leave sensitive data publicly accessible.
+> `cloud-misconfig/s3_checker.py` - Updated in v2
 
-## Threat Model
-- **Attacker**: Internet-wide scanner (like GrayhatWarfare) probing for open buckets
-- **Techniques**: Unauthenticated LIST/READ/WRITE requests to predictable bucket names
-- **Goal**: Access sensitive data (PII, credentials, backups) or upload malicious content
+## Problem
+Public object storage remains a top cause of data exposure across AWS S3, Google Cloud Storage and Azure Blob.
 
-## What the Tool Does
-Tests cloud storage buckets across three providers for:
-1. Public LIST access (directory listing)
-2. Public READ access (file download)
-3. Public WRITE access (upload test — non-destructive)
-4. ACL exposure (permission metadata readable)
-5. Static website hosting enabled (increases discoverability)
-6. Batch mode for testing multiple buckets from a file
+## Threat model
+Anonymous users list or download objects, or upload content (malware hosting, supply-chain poisoning of static assets).
 
-## Detection Logic
-- Constructs provider-specific URLs (s3.amazonaws.com, storage.googleapis.com, blob.core.windows.net)
-- Sends unauthenticated HTTP requests and interprets status codes
-- 200 on LIST = public directory; 200 on GET = public read; 200 on PUT = public write
-- Checks for XML/JSON responses indicating ACL exposure
+## What it does
+- Anonymous list/read checks for S3, GCS and Azure containers; region auto-detection
+- Path-style URLs for bucket names containing dots (virtual-host TLS fails for them)
+- `--test-write` (opt-in only) uploads a marker object and deletes it again
+- `--authenticated` audit with boto3: Block Public Access, policy status, ACL grants, encryption, versioning, logging
+- `--permutations` for common name variants; bucket lists; exit code for CI
 
-## Example Usage
+## Usage
 ```bash
-python s3_checker.py --bucket my-company-backups --provider aws
-python s3_checker.py --bucket-file targets.txt --output-json results.json
+python s3_checker.py --bucket-name my-bucket
+python s3_checker.py --bucket-name my-bucket --authenticated --profile audit
+python s3_checker.py --bucket-list buckets.txt --provider gcs --output-json out.json
 ```
 
-## Risks & False Positives
-- Some buckets are intentionally public (static websites, open datasets)
-- 403 doesn't always mean "secure" — it may mean "exists but restricted"
-- WRITE test uses a harmless probe file but should still only target owned buckets
+## How detection works
+- HTTP status and body of anonymous requests decide exposure (200 list = public listing, 403 = exists/private, 404/NoSuchBucket = absent).
+
+## Output and exit codes
+Human-readable report on stdout; `--output-json` where listed in `--help`. Exit codes: `1` when a bucket is publicly listable/readable/writable.
+
+## What changed in v2
+- Write test is opt-in and cleans up after itself (v1 left files behind).
+- Authenticated AWS audit, permutations, dotted names, exit codes.
 
 ## Limitations
-- Cannot test authenticated access (would need AWS/GCP/Azure credentials)
-- Doesn't check bucket policies or IAM roles
-- Regional detection is heuristic for AWS
+- Anonymous checks can't see object-level ACLs on unlisted keys.
+- `--authenticated` covers AWS only and needs boto3.
 
-## Interview Talking Points
-- "I check all three major cloud providers because organizations use multi-cloud"
-- "The difference between 403 and 404 leaks bucket existence — useful for enumeration"
-- "Static hosting check matters because it means the bucket is web-accessible by design"
-- "Real breaches (Capital One, Twitch) started with misconfigured bucket access"
+## References
+- [AWS S3 Block Public Access](https://docs.aws.amazon.com/AmazonS3/latest/userguide/access-control-block-public-access.html)
+
+---
+Part of the [Security Tools Portfolio](../README.md). Run the test suite with `python -m pytest tests`.

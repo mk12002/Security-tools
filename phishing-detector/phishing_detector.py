@@ -43,6 +43,9 @@ Limitations:
 from __future__ import annotations
 
 import argparse
+import sys
+import urllib.request
+import unicodedata
 import json
 import os
 import re
@@ -93,6 +96,27 @@ SUSPICIOUS_TLDS = {
     ".cricket", ".faith", ".webcam",
 }
 
+# File-extension TLDs (2023+): "invoice.zip" in an email looks like an attachment
+FILE_LIKE_TLDS = {".zip", ".mov"}
+SUSPICIOUS_TLDS |= {".icu", ".cyou", ".sbs", ".rest", ".country", ".kim", ".men", ".support", ".cfd", ".bond"}
+
+# Multi-part public suffixes (subset of the Public Suffix List) for registrable-domain logic
+MULTI_SUFFIXES = {
+    "co.uk", "org.uk", "ac.uk", "gov.uk", "ltd.uk", "plc.uk", "com.au", "net.au", "org.au", "co.nz",
+    "co.jp", "ne.jp", "or.jp", "co.in", "net.in", "org.in", "com.br", "com.cn", "com.mx", "com.tr",
+    "co.za", "com.sg", "com.hk", "co.kr", "com.ar", "com.tw", "co.id", "com.my", "com.ph", "com.vn",
+}
+
+# Free/abuse-prone hosting & tunnelling platforms: legitimate services, but phishing
+# kits are routinely hosted on them because they come with free HTTPS and a trusted parent domain.
+ABUSED_HOSTING = {
+    "pages.dev", "workers.dev", "r2.dev", "web.app", "firebaseapp.com", "netlify.app", "vercel.app",
+    "github.io", "glitch.me", "weebly.com", "wixsite.com", "000webhostapp.com", "ngrok.io",
+    "ngrok-free.app", "trycloudflare.com", "blogspot.com", "herokuapp.com", "onrender.com", "replit.app",
+    "azurewebsites.net", "web.core.windows.net", "firebasestorage.googleapis.com", "ipfs.io",
+    "dweb.link", "sites.google.com", "forms.gle", "typedream.app", "webflow.io", "framer.app",
+}
+
 # URL shortener domains
 SHORTENER_DOMAINS = {
     "bit.ly", "tinyurl.com", "goo.gl", "t.co", "ow.ly",
@@ -125,10 +149,12 @@ PHISHING_KEYWORDS = {
 HOMOGLYPHS: Dict[str, str] = {
     'а': 'a', 'е': 'e', 'і': 'i', 'о': 'o', 'р': 'p',
     'с': 'c', 'у': 'y', 'х': 'x', 'ѕ': 's', 'ω': 'w',
-    '0': 'o', '1': 'l', 'ı': 'i', 'ɡ': 'g', 'ɑ': 'a',
+    'ı': 'i', 'ɡ': 'g', 'ɑ': 'a',   # digits are handled by the number-substitution check
     'ν': 'v', 'ʀ': 'r', 'ᴍ': 'm', 'ᴛ': 't', 'ⅰ': 'i',
 }
 
+
+ONLINE = False
 
 # ---------------------------------------------------------------------------
 # URL Analysis Functions
@@ -141,12 +167,31 @@ def analyze_url(url: str) -> PhishingResult:
     """
     signals: List[PhishingSignal] = []
 
+    # Dangerous non-network schemes must be checked BEFORE normalisation
+    # (v1 prepended http:// first, so this check could never fire).
+    low = url.strip().lower()
+    if low.startswith(('data:', 'javascript:', 'vbscript:', 'file:', 'blob:')):
+        sig = PhishingSignal(
+            name="Dangerous URI scheme", severity="CRITICAL", weight=60.0,
+            description="data:/javascript:/file: URIs render or execute content without a real website "
+                        "(used for HTML-smuggling credential pages)",
+            evidence=f"Scheme: {low.split(':', 1)[0]}:",
+        )
+        return PhishingResult(url, "", 60.0, "HIGH", True, [sig], {"scheme": low.split(':', 1)[0]},
+                              _generate_recommendations([sig], 60.0))
+
     # Normalize URL
-    if not url.startswith(('http://', 'https://')):
+    if '://' not in url:
         url = 'http://' + url
 
     parsed = urlparse(url)
-    domain = parsed.netloc.lower()
+    domain = (parsed.hostname or "").lower()
+    # IDN: decode punycode so homoglyph checks see the real characters
+    try:
+        unicode_domain = domain.encode("ascii").decode("idna") if "xn--" in domain else domain
+    except UnicodeError:
+        unicode_domain = domain
+    registered = _registered_domain(domain)
     path = parsed.path.lower()
     full_url = url.lower()
 
@@ -196,9 +241,11 @@ def analyze_url(url: str) -> PhishingResult:
             ))
             break
 
-    # 5. Brand impersonation
-    for brand in TARGET_BRANDS:
-        if brand in domain and not _is_legitimate_brand_domain(domain, brand):
+    # 5. Brand impersonation (token-based; v1 matched substrings, so "cra" hit craigslist.org)
+    tokens = re.split(r"[.\-_]", domain)
+    for brand in sorted(TARGET_BRANDS, key=len, reverse=True):
+        hit = brand in tokens if len(brand) <= 4 else any(brand in t for t in tokens)
+        if hit and not _is_legitimate_brand_domain(domain, brand):
             signals.append(PhishingSignal(
                 name="Brand name in suspicious domain",
                 severity="HIGH", weight=12.0,
@@ -221,9 +268,9 @@ def analyze_url(url: str) -> PhishingResult:
             evidence=f"Keywords: {', '.join(found_keywords[:5])}",
         ))
 
-    # 7. Excessive subdomains
-    subdomain_count = domain.count('.') - 1  # Subtract TLD dot
-    if subdomain_count >= 3:
+    # 7. Excessive subdomains (relative to the registrable domain)
+    subdomain_count = max(0, domain.count('.') - registered.count('.'))
+    if subdomain_count >= 3 and not _is_ip_address(domain):
         signals.append(PhishingSignal(
             name="Excessive subdomains",
             severity="MEDIUM", weight=8.0,
@@ -242,7 +289,7 @@ def analyze_url(url: str) -> PhishingResult:
         ))
 
     # 9. Special characters in domain
-    special_chars = sum(1 for c in domain if c in '-_')
+    special_chars = sum(1 for c in unicode_domain.replace("xn--", "") if c in '-_')
     if special_chars >= 3:
         signals.append(PhishingSignal(
             name="Many special characters in domain",
@@ -269,13 +316,24 @@ def analyze_url(url: str) -> PhishingResult:
             evidence=f"URL contains @: potential URL authority confusion attack",
         ))
 
-    # 12. Data URI / javascript URI
-    if url.startswith(('data:', 'javascript:')):
+    # 12. Abuse-prone free hosting / tunnels
+    host_platform = next((h for h in ABUSED_HOSTING if domain == h or domain.endswith("." + h)), None)
+    if host_platform:
+        brandish = any(b in domain for b in TARGET_BRANDS if len(b) > 4)
         signals.append(PhishingSignal(
-            name="Dangerous URI scheme",
-            severity="CRITICAL", weight=15.0,
-            description="Data/JavaScript URIs can execute code without a server",
-            evidence=f"Scheme: {url[:20]}...",
+            name="Hosted on free/abuse-prone platform",
+            severity="HIGH" if brandish else "MEDIUM", weight=14.0 if brandish else 6.0,
+            description="Phishing kits favour free hosting/tunnels (trusted parent domain, free TLS)",
+            evidence=f"Platform: {host_platform}" + (" + brand name in subdomain" if brandish else ""),
+        ))
+
+    # 12b. File-extension TLDs (.zip/.mov)
+    tld_now = _extract_tld(domain)
+    if tld_now in FILE_LIKE_TLDS:
+        signals.append(PhishingSignal(
+            name="File-extension TLD", severity="MEDIUM", weight=8.0,
+            description=f"'{tld_now}' domains can masquerade as file names in emails/chats",
+            evidence=f"Domain: {domain}",
         ))
 
     # 13. Double slashes in path
@@ -298,7 +356,7 @@ def analyze_url(url: str) -> PhishingResult:
         ))
 
     # 15. Homoglyphs
-    homoglyph_found = _check_homoglyphs(domain)
+    homoglyph_found = _check_homoglyphs(unicode_domain)
     if homoglyph_found:
         signals.append(PhishingSignal(
             name="Homoglyph characters detected",
@@ -308,7 +366,7 @@ def analyze_url(url: str) -> PhishingResult:
         ))
 
     # 16. Typosquatting patterns
-    typosquat = _check_typosquatting(domain)
+    typosquat = _check_typosquatting(registered)
     if typosquat:
         signals.append(PhishingSignal(
             name="Possible typosquatting",
@@ -334,7 +392,7 @@ def analyze_url(url: str) -> PhishingResult:
 
     # --- Calculate risk score ---
     total_weight = sum(s.weight for s in signals)
-    risk_score = min(100.0, total_weight)
+    risk_score = min(100.0, _floor(signals, total_weight))
 
     if risk_score >= 70:
         risk_label = "CRITICAL"
@@ -356,8 +414,11 @@ def analyze_url(url: str) -> PhishingResult:
         "has_https": parsed.scheme == "https",
     }
 
-    # Try WHOIS-style domain age check
-    domain_age = _check_domain_age(domain)
+    domain_info["registered_domain"] = registered
+    if unicode_domain != domain:
+        domain_info["unicode_domain"] = unicode_domain
+    # Domain age via RDAP (opt-in network lookup)
+    domain_age = _check_domain_age(registered) if ONLINE and not _is_ip_address(domain) else None
     if domain_age is not None:
         domain_info["domain_age_days"] = domain_age
         if domain_age < 30:
@@ -369,7 +430,7 @@ def analyze_url(url: str) -> PhishingResult:
             ))
             # Recalculate score
             total_weight = sum(s.weight for s in signals)
-            risk_score = min(100.0, total_weight)
+            risk_score = min(100.0, _floor(signals, total_weight))
 
     # Recommendations
     recommendations = _generate_recommendations(signals, risk_score)
@@ -415,7 +476,18 @@ def _extract_tld(domain: str) -> str:
 def _is_legitimate_brand_domain(domain: str, brand: str) -> bool:
     """Check if domain is the legitimate brand domain."""
     legitimate_domains = {
-        "paypal": ["paypal.com"],
+        "paypal": ["paypal.com", "paypal.me", "paypalobjects.com"],
+        "linkedin": ["linkedin.com", "lnkd.in"], "dropbox": ["dropbox.com", "dropboxusercontent.com"],
+        "instagram": ["instagram.com"], "whatsapp": ["whatsapp.com", "whatsapp.net", "wa.me"],
+        "outlook": ["outlook.com", "live.com", "office.com"], "office365": ["office365.com", "office.com"],
+        "yahoo": ["yahoo.com", "yahoo.co.jp"], "gmail": ["gmail.com", "google.com"],
+        "icloud": ["icloud.com", "apple.com"], "coinbase": ["coinbase.com"], "steam": ["steampowered.com", "steamcommunity.com"],
+        "discord": ["discord.com", "discord.gg", "discordapp.com"], "telegram": ["telegram.org", "t.me"],
+        "adobe": ["adobe.com"], "spotify": ["spotify.com"], "uber": ["uber.com"], "airbnb": ["airbnb.com"],
+        "fedex": ["fedex.com"], "usps": ["usps.com"], "dhl": ["dhl.com", "dhl.de"], "irs": ["irs.gov"],
+        "hmrc": ["hmrc.gov.uk", "gov.uk"], "chase": ["chase.com"], "roblox": ["roblox.com"],
+        "epic": ["epicgames.com"], "citi": ["citi.com", "citibank.com"], "wells": ["wellsfargo.com"],
+        "blockchain": ["blockchain.com"], "cra": ["canada.ca"],
         "google": ["google.com", "google.co.uk", "googleapis.com"],
         "microsoft": ["microsoft.com", "live.com", "outlook.com"],
         "apple": ["apple.com", "icloud.com"],
@@ -429,13 +501,47 @@ def _is_legitimate_brand_domain(domain: str, brand: str) -> bool:
     return any(domain == d or domain.endswith("." + d) for d in legit)
 
 
+def _script(ch: str) -> str:
+    if ch.isascii():
+        return "latin" if ch.isalpha() else "common"
+    name = unicodedata.name(ch, "")
+    for sc in ("LATIN", "CYRILLIC", "GREEK", "ARMENIAN", "CHEROKEE"):
+        if name.startswith(sc):
+            return sc.lower()
+    return "other"
+
+
 def _check_homoglyphs(domain: str) -> str:
-    """Check for homoglyph characters in domain."""
+    """Flag labels that MIX scripts (e.g. Latin + Cyrillic) or use known
+    confusables. A label written entirely in one non-Latin script is normal IDN
+    usage and is not flagged on its own."""
     found = []
-    for char in domain:
-        if char in HOMOGLYPHS:
-            found.append(f"'{char}'->'{HOMOGLYPHS[char]}'")
-    return ", ".join(found) if found else ""
+    for label in domain.split("."):
+        scripts = {_script(c) for c in label} - {"common"}
+        if len(scripts) > 1:
+            found.append(f"mixed scripts {sorted(scripts)} in '{label}'")
+        for char in label:
+            if char in HOMOGLYPHS:
+                found.append(f"'{char}' (U+{ord(char):04X}) looks like '{HOMOGLYPHS[char]}'")
+    return ", ".join(dict.fromkeys(found)) if found else ""
+
+
+def _floor(signals: List[PhishingSignal], total: float) -> float:
+    """Why: additive weights let one decisive signal (a homograph) drown in a
+    low total. Severity floors keep strong evidence from being scored as LOW."""
+    sev = [x.severity for x in signals]
+    if "CRITICAL" in sev:
+        total = max(total, 70.0)
+    elif sev.count("HIGH") >= 2:
+        total = max(total, 50.0)
+    return total
+
+
+def _registered_domain(domain: str) -> str:
+    parts = domain.split(".")
+    if len(parts) >= 3 and ".".join(parts[-2:]) in MULTI_SUFFIXES:
+        return ".".join(parts[-3:])
+    return ".".join(parts[-2:]) if len(parts) >= 2 else domain
 
 
 def _check_typosquatting(domain: str) -> Optional[str]:
@@ -486,24 +592,22 @@ def _levenshtein_distance(s1: str, s2: str) -> int:
 
 def _check_domain_age(domain: str) -> Optional[int]:
     """
-    Attempt to estimate domain age by checking SSL certificate issuance.
-    A full WHOIS lookup would require the `python-whois` library.
+    Domain registration age via RDAP (the JSON successor to WHOIS, mandatory
+    for gTLD registries since 2019). rdap.org redirects to the right registry.
+    Why not the TLS certificate: v1 used getpeercert() under CERT_NONE, which
+    returns {} -- and certificates are re-issued every few weeks anyway.
     """
     try:
-        context = ssl.create_default_context()
-        context.check_hostname = False
-        context.verify_mode = ssl.CERT_NONE
-
-        with socket.create_connection((domain, 443), timeout=5) as raw_sock:
-            with context.wrap_socket(raw_sock, server_hostname=domain) as sock:
-                cert = sock.getpeercert()
-                if cert:
-                    not_before = cert.get('notBefore', '')
-                    if not_before:
-                        issued = datetime.strptime(not_before, "%b %d %H:%M:%S %Y %Z")
-                        age = (datetime.now() - issued).days
-                        return age
-    except Exception:
+        req = urllib.request.Request(f"https://rdap.org/domain/{domain}",
+                                     headers={"Accept": "application/rdap+json",
+                                              "User-Agent": "phishing-detector/2"})
+        with urllib.request.urlopen(req, timeout=10) as r:
+            data = json.loads(r.read())
+        for ev in data.get("events", []):
+            if ev.get("eventAction") == "registration":
+                reg = datetime.fromisoformat(ev["eventDate"].replace("Z", "+00:00"))
+                return (datetime.now(reg.tzinfo) - reg).days
+    except (OSError, ValueError, KeyError):
         pass
     return None
 
@@ -599,7 +703,15 @@ def main() -> None:
     parser.add_argument("--urls", help="File containing URLs (one per line)")
     parser.add_argument("--output-json", help="Write JSON report to file")
 
+    parser.add_argument("--online", action="store_true",
+                        help="Look up domain registration age via RDAP (network)")
     args = parser.parse_args()
+    global ONLINE
+    ONLINE = args.online
+    try:
+        sys.stdout.reconfigure(errors="replace")   # IDN output on legacy consoles
+    except AttributeError:
+        pass
 
     urls = []
     if args.url:

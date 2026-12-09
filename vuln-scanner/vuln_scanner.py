@@ -1,666 +1,658 @@
 """
-Vulnerability Scanner
+Vulnerability Scanner (v2)
 ======================================================
-A comprehensive CLI tool for scanning hosts, detecting services, looking up
-CVEs, and generating vulnerability assessment reports.
+Network vulnerability scanner: TCP scan -> protocol-aware service/version
+detection -> precise CVE version-range matching -> exposure checks ->
+optional live enrichment (NVD CVE API 2.0, CISA KEV, FIRST EPSS).
 
 Why this tool exists (security reasoning):
-  Vulnerability scanning is a core security practice. It combines port
-  scanning, service fingerprinting, and CVE database correlation to
-  identify exploitable weaknesses. Understanding vulnerability assessment
-  methodology is essential for security engineers, penetration testers,
-  and compliance auditors.
+  Attackers mass-scan the internet for two things: known-vulnerable versions
+  (e.g. OpenSSH regreSSHion, Apache path traversal) and services that should
+  never be exposed without auth (Redis, Docker API, Elasticsearch, etcd).
+  v1 matched CVEs with loose regexes, so any "windows" banner became a
+  CRITICAL EternalBlue and any Redis a CRITICAL RCE -- the false-positive
+  flood that makes teams ignore scanners. v2 only reports a CVE when the
+  product AND version fall inside the advisory's affected range, and reports
+  exposure issues only when a protocol probe confirms them.
+  Prioritise with CISA KEV ("exploited in the wild") and EPSS (probability
+  of exploitation in 30 days) rather than CVSS alone.
 
 Features:
-  - Host discovery (ping check)
-  - TCP port scanning with service detection
-  - Banner grabbing for version identification
-  - Service version fingerprinting
-  - CVE lookup via service name/version matching
-  - Risk rating (Critical/High/Medium/Low/Info)
-  - CVSS score estimation
-  - Remediation suggestions
-  - CSV/JSON/HTML report export
-  - Built-in vulnerability database (no API required)
+  - Threaded TCP connect scan with open / closed / filtered states
+  - Probes: passive banner, HTTP(S) HEAD (Server, X-Powered-By), Redis PING/INFO,
+    Memcached version, Docker Engine API /version, Elasticsearch /, etcd /version,
+    MySQL handshake, SMTP/FTP/SSH/POP3/IMAP banners
+  - Curated CVE rules with exact affected version ranges (OpenSSH, Apache httpd,
+    nginx, PHP, vsftpd, ProFTPD, Exim, Redis) + end-of-life detection
+  - Unauthenticated-exposure findings that are CONFIRMED, not guessed
+  - --online: NVD CVE API 2.0 lookup per detected CPE (NVD_API_KEY env for higher
+    rate limits), CISA KEV flag, EPSS score
+  - --check "product version" for offline lookups without scanning
+  - JSON / CSV output; exit code 1 when HIGH/CRITICAL findings exist (CI-friendly)
 
 Usage:
-  python vuln_scanner.py --target 192.168.1.1
-  python vuln_scanner.py --target example.com --ports 1-1024
-  python vuln_scanner.py --target 10.0.0.1 --deep --output-json report.json
-  python vuln_scanner.py --target example.com --ports 80,443,22 --output-csv vulns.csv
+  python vuln_scanner.py --target 192.168.1.10
+  python vuln_scanner.py --target scanme.example --ports 1-1024 --online
+  python vuln_scanner.py --target 10.0.0.5 --ports 22,80,443,6379 --output-json r.json
+  python vuln_scanner.py --check "openssh 9.3p1" --check "apache 2.4.49" --online
 
 Limitations:
-  - Built-in CVE database is a small curated subset; not comprehensive
-  - Service version detection is heuristic (banner-based)
-  - No exploit verification (detection only)
-  - No authenticated scanning
-  - Cannot detect all vulnerability types (logic flaws, etc.)
-  - For production: use OpenVAS, Nessus, or Qualys
+  - Version-based: distro packages often backport fixes without changing the
+    upstream version string (e.g. Ubuntu's OpenSSH 8.9p1-3ubuntu0.10 is patched
+    for regreSSHion). Treat version findings as "verify", not "confirmed".
+  - Banners can be hidden or faked; no authenticated (credentialed) checks.
+  - Built-in rules are a small, high-confidence set; use --online, or a full
+    scanner (OpenVAS/Greenbone, Nessus, Nuclei) for coverage.
+  - Only scan systems you own or are authorised to test.
 """
 
 from __future__ import annotations
 
 import argparse
 import csv
+import errno
 import json
 import os
 import re
 import socket
+import ssl
+import struct
 import sys
-import threading
 import time
-from concurrent.futures import ThreadPoolExecutor, as_completed
-from dataclasses import dataclass, asdict, field
-from datetime import datetime
-from typing import Dict, List, Optional, Set, Tuple
-
+import urllib.parse
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import asdict, dataclass, field
+from datetime import datetime, timezone
+from typing import Dict, List, Optional, Tuple
 
 # ---------------------------------------------------------------------------
 # Data model
 # ---------------------------------------------------------------------------
 @dataclass
-class ServiceInfo:
+class Service:
     port: int
-    protocol: str
-    service: str
-    version: Optional[str]
-    banner: Optional[str]
-    state: str  # open, closed, filtered
+    state: str                         # open / closed / filtered
+    name: str = "unknown"
+    product: Optional[str] = None      # normalised product key, e.g. "openssh"
+    version: Optional[str] = None
+    banner: Optional[str] = None
+    tls: bool = False
+    extra: Dict[str, str] = field(default_factory=dict)
 
 
 @dataclass
-class Vulnerability:
-    cve_id: str
-    service: str
-    severity: str       # CRITICAL, HIGH, MEDIUM, LOW, INFO
-    cvss_score: float
-    description: str
-    affected_versions: str
-    remediation: str
-    references: List[str]
-
-
-@dataclass
-class ScanResult:
-    target: str
-    ip_address: str
-    scan_start: str
-    scan_end: str
-    duration_seconds: float
-    host_alive: bool
-    services: List[ServiceInfo]
-    vulnerabilities: List[Vulnerability]
-    risk_summary: Dict[str, int]
-    overall_risk: str
-    recommendations: List[str]
+class Finding:
+    port: Optional[int]
+    severity: str
+    title: str
+    cve: Optional[str] = None
+    cvss: Optional[float] = None
+    product: Optional[str] = None
+    version: Optional[str] = None
+    evidence: str = ""
+    remediation: str = ""
+    confidence: str = "version-match"  # version-match / confirmed / nvd
+    kev: bool = False
+    epss: Optional[float] = None
 
 
 # ---------------------------------------------------------------------------
-# Well-known ports
+# Version handling
 # ---------------------------------------------------------------------------
-WELL_KNOWN_PORTS = {
-    20: "ftp-data", 21: "ftp", 22: "ssh", 23: "telnet", 25: "smtp",
-    53: "dns", 80: "http", 110: "pop3", 111: "rpcbind", 135: "msrpc",
-    139: "netbios-ssn", 143: "imap", 443: "https", 445: "smb",
-    465: "smtps", 587: "smtp", 993: "imaps", 995: "pop3s",
-    1433: "mssql", 1521: "oracle", 3306: "mysql", 3389: "rdp",
-    5432: "postgresql", 5900: "vnc", 6379: "redis", 8080: "http-proxy",
-    8443: "https-alt", 9200: "elasticsearch", 27017: "mongodb",
+def vkey(v: str) -> Tuple[int, ...]:
+    """'9.3p1' -> (9,3,1); '1.3.5a' -> (1,3,5,1); '1.3.5rc2' -> (1,3,5,-1,2)."""
+    out: List[int] = []
+    for tok in re.findall(r"\d+|[a-z]+", v.lower()):
+        if tok.isdigit():
+            out.append(int(tok))
+        elif tok == "p":
+            continue
+        elif tok in ("rc", "beta", "alpha", "dev", "pre"):
+            out.append(-1)
+        else:
+            out.append(ord(tok[0]) - 96)
+    return tuple(out)
+
+
+def vcmp(a: str, b: str) -> int:
+    ka, kb = vkey(a), vkey(b)
+    n = max(len(ka), len(kb))
+    ka, kb = ka + (0,) * (n - len(ka)), kb + (0,) * (n - len(kb))
+    return (ka > kb) - (ka < kb)
+
+
+def in_range(v: str, introduced: Optional[str], fixed: Optional[str], last: Optional[str] = None) -> bool:
+    if introduced and vcmp(v, introduced) < 0:
+        return False
+    if fixed and vcmp(v, fixed) >= 0:
+        return False
+    if last and vcmp(v, last) > 0:
+        return False
+    return True
+
+
+# ---------------------------------------------------------------------------
+# Curated CVE rules (product, ranges[(introduced, fixed, last_affected)], ...)
+# Only advisories with clear upstream version ranges are included.
+# ---------------------------------------------------------------------------
+RULES: List[Dict] = [
+    {"product": "openssh", "cve": "CVE-2024-6387", "cvss": 8.1, "sev": "HIGH",
+     "title": "regreSSHion: signal-handler race -> unauthenticated RCE as root (glibc Linux)",
+     "ranges": [(None, "4.4p1", None), ("8.5p1", "9.8p1", None)], "fix": "Upgrade to OpenSSH 9.8p1+ (or distro-patched build); LoginGraceTime 0 mitigates"},
+    {"product": "openssh", "cve": "CVE-2023-38408", "cvss": 9.8, "sev": "CRITICAL",
+     "title": "ssh-agent PKCS#11 provider loading -> RCE via forwarded agent",
+     "ranges": [(None, "9.3p2", None)], "fix": "Upgrade to 9.3p2+; avoid agent forwarding to untrusted hosts"},
+    {"product": "openssh", "cve": "CVE-2025-26465", "cvss": 6.8, "sev": "MEDIUM",
+     "title": "Client MitM when VerifyHostKeyDNS is enabled",
+     "ranges": [("6.8p1", "9.9p2", None)], "fix": "Upgrade to 9.9p2+; keep VerifyHostKeyDNS=no"},
+    {"product": "openssh", "cve": "CVE-2023-48795", "cvss": 5.9, "sev": "MEDIUM",
+     "title": "Terrapin prefix-truncation attack on SSH channel integrity",
+     "ranges": [(None, "9.6p1", None)], "fix": "Upgrade to 9.6p1+ (strict kex) or disable chacha20-poly1305 and *-etm MACs"},
+    {"product": "apache", "cve": "CVE-2021-41773", "cvss": 7.5, "sev": "CRITICAL",
+     "title": "Path traversal / RCE (mod_cgi) -- mass-exploited, CISA KEV",
+     "ranges": [("2.4.49", None, "2.4.49")], "fix": "Upgrade to 2.4.51+"},
+    {"product": "apache", "cve": "CVE-2021-42013", "cvss": 9.8, "sev": "CRITICAL",
+     "title": "Incomplete fix for CVE-2021-41773: traversal -> RCE, CISA KEV",
+     "ranges": [("2.4.49", None, "2.4.50")], "fix": "Upgrade to 2.4.51+"},
+    {"product": "apache", "cve": "CVE-2021-44790", "cvss": 9.8, "sev": "CRITICAL",
+     "title": "mod_lua multipart parser buffer overflow",
+     "ranges": [(None, None, "2.4.51")], "fix": "Upgrade to 2.4.52+ (only exploitable with mod_lua r:parsebody)"},
+    {"product": "apache", "cve": "CVE-2023-25690", "cvss": 9.8, "sev": "CRITICAL",
+     "title": "HTTP request smuggling via mod_proxy RewriteRule/ProxyPassMatch",
+     "ranges": [("2.4.0", "2.4.56", None)], "fix": "Upgrade to 2.4.56+"},
+    {"product": "apache", "cve": "CVE-2024-38476", "cvss": 9.8, "sev": "CRITICAL",
+     "title": "Backend response headers can trigger info disclosure/SSRF/local script exec",
+     "ranges": [(None, "2.4.60", None)], "fix": "Upgrade to 2.4.60+ (2.4.62+ recommended)"},
+    {"product": "nginx", "cve": "CVE-2021-23017", "cvss": 7.7, "sev": "HIGH",
+     "title": "DNS resolver off-by-one heap write (when `resolver` is configured)",
+     "ranges": [("0.6.18", "1.20.1", None)], "fix": "Upgrade to 1.20.1+ / 1.21.0+"},
+    {"product": "php", "cve": "CVE-2024-4577", "cvss": 9.8, "sev": "CRITICAL",
+     "title": "PHP-CGI argument injection (Windows, certain code pages) -- CISA KEV",
+     "ranges": [("8.1.0", "8.1.29", None), ("8.2.0", "8.2.20", None), ("8.3.0", "8.3.8", None)],
+     "fix": "Upgrade PHP; only exploitable with PHP-CGI on Windows"},
+    {"product": "vsftpd", "cve": "CVE-2011-2523", "cvss": 9.8, "sev": "CRITICAL",
+     "title": "vsftpd 2.3.4 backdoored source tarball (shell on port 6200)",
+     "ranges": [("2.3.4", None, "2.3.4")], "fix": "Reinstall vsftpd from a trusted source"},
+    {"product": "proftpd", "cve": "CVE-2015-3306", "cvss": 10.0, "sev": "CRITICAL",
+     "title": "mod_copy unauthenticated SITE CPFR/CPTO file copy -> RCE",
+     "ranges": [("1.3.5", "1.3.5a", None)], "fix": "Upgrade ProFTPD; disable mod_copy"},
+    {"product": "exim", "cve": "CVE-2019-10149", "cvss": 9.8, "sev": "CRITICAL",
+     "title": "'Return of the WIZard' remote command execution -- CISA KEV",
+     "ranges": [("4.87", "4.92", None)], "fix": "Upgrade to Exim 4.92+"},
+    {"product": "redis", "cve": "CVE-2025-49844", "cvss": 9.9, "sev": "CRITICAL",
+     "title": "RediShell: Lua use-after-free -> RCE (needs ability to run EVAL; trivial if no auth)",
+     "ranges": [(None, "6.2.20", None), ("7.0.0", "7.2.11", None), ("7.4.0", "7.4.6", None),
+                ("8.0.0", "8.0.4", None), ("8.2.0", "8.2.2", None)],
+     "fix": "Upgrade to 6.2.20 / 7.2.11 / 7.4.6 / 8.0.4 / 8.2.2+; require AUTH; restrict EVAL via ACL"},
+]
+
+# End-of-life lines as of late 2026 (no more security fixes).
+EOL = [
+    ("php", None, "8.2.0", "PHP < 8.2 is end-of-life (8.1 security support ended 2025-12-31)"),
+    ("apache", None, "2.4.0", "Apache httpd 2.2 and older are end-of-life since 2018"),
+    ("openssh", None, "7.0", "OpenSSH < 7.0 is over a decade old; many unpatched issues"),
+    ("nginx", None, "1.20.0", "nginx < 1.20 is out of support"),
+]
+
+CPE = {"openssh": "openbsd:openssh", "apache": "apache:http_server", "nginx": "f5:nginx",
+       "php": "php:php", "vsftpd": "beasts:vsftpd", "proftpd": "proftpd:proftpd", "exim": "exim:exim",
+       "redis": "redis:redis", "mysql": "oracle:mysql", "mariadb": "mariadb:mariadb",
+       "postgresql": "postgresql:postgresql", "openssl": "openssl:openssl", "iis": "microsoft:internet_information_services",
+       "lighttpd": "lighttpd:lighttpd", "dovecot": "dovecot:dovecot", "postfix": "postfix:postfix"}
+
+PRODUCT_PATTERNS = [
+    ("openssh", r"OpenSSH[_ ]([\w.]+)"),
+    ("apache", r"Apache/(\d+\.\d+\.\d+)"),
+    ("nginx", r"nginx/(\d+\.\d+\.\d+)"),
+    ("php", r"PHP/(\d+\.\d+\.\d+)"),
+    ("iis", r"Microsoft-IIS/(\d+\.\d+)"),
+    ("lighttpd", r"lighttpd/(\d+\.\d+\.\d+)"),
+    ("openssl", r"OpenSSL/(\d+\.\d+\.\d+\w*)"),
+    ("vsftpd", r"vsFTPd (\d+\.\d+\.\d+)"),
+    ("proftpd", r"ProFTPD (\d+\.\d+\.\d+\w*)"),
+    ("exim", r"Exim (\d+\.\d+)"),
+    ("postfix", r"Postfix"),
+    ("dovecot", r"Dovecot"),
+    ("redis", r"redis_version:(\d+\.\d+\.\d+)"),
+    ("mariadb", r"(\d+\.\d+\.\d+)-MariaDB"),
+    ("mysql", r"^(\d+\.\d+\.\d+)"),
+]
+
+# Exposure policy: services that should rarely face untrusted networks.
+EXPOSURE = {
+    23: ("HIGH", "Telnet exposed (cleartext credentials)", "Disable Telnet; use SSH"),
+    21: ("LOW", "FTP exposed (cleartext unless FTPS)", "Prefer SFTP"),
+    445: ("HIGH", "SMB exposed", "Never expose SMB to the internet; block 445 at the edge"),
+    3389: ("MEDIUM", "RDP exposed", "Put RDP behind VPN/ZTNA; enforce NLA + MFA"),
+    5900: ("MEDIUM", "VNC exposed", "Tunnel VNC over SSH/VPN; require strong auth"),
+    3306: ("MEDIUM", "MySQL exposed", "Bind databases to private interfaces"),
+    5432: ("MEDIUM", "PostgreSQL exposed", "Bind databases to private interfaces"),
+    1433: ("MEDIUM", "MSSQL exposed", "Bind databases to private interfaces"),
+    27017: ("HIGH", "MongoDB exposed", "Enable auth and bind to private interfaces"),
+    9042: ("MEDIUM", "Cassandra exposed", "Restrict to private network"),
+    6443: ("MEDIUM", "Kubernetes API exposed", "Restrict API server to admin networks / private endpoint"),
+    10250: ("HIGH", "Kubelet API exposed", "Block 10250 externally; disable anonymous auth"),
+    2049: ("MEDIUM", "NFS exposed", "Restrict NFS exports to trusted hosts"),
+    5985: ("MEDIUM", "WinRM (HTTP) exposed", "Restrict WinRM; prefer HTTPS 5986 + allow-lists"),
 }
 
-DEFAULT_SCAN_PORTS = [
-    21, 22, 23, 25, 53, 80, 110, 111, 135, 139, 143, 443, 445,
-    465, 587, 993, 995, 1433, 1521, 3306, 3389, 5432, 5900,
-    6379, 8080, 8443, 9200, 27017,
-]
+COMMON_PORTS = [21, 22, 23, 25, 53, 80, 110, 111, 135, 139, 143, 389, 443, 445, 465, 587, 631, 993, 995,
+                1433, 1521, 2049, 2375, 2376, 2379, 3000, 3306, 3389, 5000, 5432, 5601, 5900, 5985, 6379,
+                6443, 8000, 8080, 8081, 8443, 8888, 9000, 9042, 9090, 9200, 9300, 10250, 11211, 27017]
+TLS_PORTS = {443, 465, 636, 993, 995, 2376, 5986, 6443, 8443, 10250}
+HTTP_PORTS = {80, 443, 2375, 2379, 3000, 5000, 5601, 8000, 8080, 8081, 8443, 8888, 9000, 9090, 9200}
 
 
 # ---------------------------------------------------------------------------
-# Built-in vulnerability database
+# Scanning & probing
 # ---------------------------------------------------------------------------
-# A curated subset of well-known vulnerabilities for common services.
-# In production, this would query the NVD API or a local CVE database.
-
-VULN_DATABASE: List[Dict] = [
-    # SSH vulnerabilities
-    {
-        "cve": "CVE-2023-48795", "service": "ssh", "severity": "MEDIUM",
-        "cvss": 5.9, "description": "Terrapin Attack  -- SSH channel integrity bypass",
-        "affected": "OpenSSH < 9.6", "pattern": r"openssh[_-]([0-8]\.|9\.[0-5])",
-        "remediation": "Upgrade to OpenSSH 9.6 or later",
-        "refs": ["https://nvd.nist.gov/vuln/detail/CVE-2023-48795"],
-    },
-    {
-        "cve": "CVE-2024-6387", "service": "ssh", "severity": "CRITICAL",
-        "cvss": 9.8, "description": "regreSSHion  -- unauthenticated RCE in OpenSSH",
-        "affected": "OpenSSH 8.5p1 - 9.7p1", "pattern": r"openssh[_-](8\.[5-9]|9\.[0-7])",
-        "remediation": "Upgrade to OpenSSH 9.8p1 or later immediately",
-        "refs": ["https://nvd.nist.gov/vuln/detail/CVE-2024-6387"],
-    },
-    # HTTP/Web vulnerabilities
-    {
-        "cve": "CVE-2021-44228", "service": "http", "severity": "CRITICAL",
-        "cvss": 10.0, "description": "Log4Shell  -- Apache Log4j RCE",
-        "affected": "Apache Log4j 2.0 - 2.14.1", "pattern": r"log4j[_-]2\.(0|[1-9]|1[0-4])\.",
-        "remediation": "Upgrade to Log4j 2.17.1 or later",
-        "refs": ["https://nvd.nist.gov/vuln/detail/CVE-2021-44228"],
-    },
-    {
-        "cve": "CVE-2021-41773", "service": "http", "severity": "HIGH",
-        "cvss": 7.5, "description": "Apache HTTP Server path traversal",
-        "affected": "Apache/2.4.49", "pattern": r"apache/2\.4\.49\b",
-        "remediation": "Upgrade to Apache 2.4.51 or later",
-        "refs": ["https://nvd.nist.gov/vuln/detail/CVE-2021-41773"],
-    },
-    {
-        "cve": "CVE-2017-5638", "service": "http", "severity": "CRITICAL",
-        "cvss": 10.0, "description": "Apache Struts 2 RCE (Equifax breach)",
-        "affected": "Apache Struts 2.3.5 - 2.3.31, 2.5 - 2.5.10",
-        "pattern": r"struts", "remediation": "Upgrade Apache Struts to latest version",
-        "refs": ["https://nvd.nist.gov/vuln/detail/CVE-2017-5638"],
-    },
-    # FTP
-    {
-        "cve": "CVE-2015-3306", "service": "ftp", "severity": "CRITICAL",
-        "cvss": 10.0, "description": "ProFTPD mod_copy unauthenticated file copy",
-        "affected": "ProFTPD < 1.3.5b", "pattern": r"proftpd[_\s]1\.3\.[0-4]",
-        "remediation": "Upgrade to ProFTPD 1.3.5b or later",
-        "refs": ["https://nvd.nist.gov/vuln/detail/CVE-2015-3306"],
-    },
-    {
-        "cve": "CVE-2011-0762", "service": "ftp", "severity": "MEDIUM",
-        "cvss": 5.0, "description": "vsftpd 2.3.4 backdoor (intentionally planted)",
-        "affected": "vsftpd 2.3.4", "pattern": r"vsftpd\s*2\.3\.4",
-        "remediation": "Upgrade to latest vsftpd version from trusted source",
-        "refs": ["https://nvd.nist.gov/vuln/detail/CVE-2011-0762"],
-    },
-    # SMB
-    {
-        "cve": "CVE-2017-0144", "service": "smb", "severity": "CRITICAL",
-        "cvss": 9.8, "description": "EternalBlue  -- WannaCry / NotPetya SMBv1 RCE",
-        "affected": "Windows SMBv1", "pattern": r"(smb|microsoft-ds|windows)",
-        "remediation": "Apply MS17-010 patch, disable SMBv1",
-        "refs": ["https://nvd.nist.gov/vuln/detail/CVE-2017-0144"],
-    },
-    # MySQL
-    {
-        "cve": "CVE-2012-2122", "service": "mysql", "severity": "HIGH",
-        "cvss": 7.5, "description": "MySQL authentication bypass",
-        "affected": "MySQL 5.1, 5.5, 5.6 (specific builds)",
-        "pattern": r"mysql.*5\.[156]\.",
-        "remediation": "Upgrade to patched MySQL version",
-        "refs": ["https://nvd.nist.gov/vuln/detail/CVE-2012-2122"],
-    },
-    # Redis
-    {
-        "cve": "CVE-2022-0543", "service": "redis", "severity": "CRITICAL",
-        "cvss": 10.0, "description": "Redis Lua sandbox escape RCE",
-        "affected": "Redis (Debian packages)", "pattern": r"redis",
-        "remediation": "Upgrade Redis and restrict network access",
-        "refs": ["https://nvd.nist.gov/vuln/detail/CVE-2022-0543"],
-    },
-    # Elasticsearch
-    {
-        "cve": "CVE-2015-1427", "service": "elasticsearch", "severity": "CRITICAL",
-        "cvss": 9.8, "description": "Elasticsearch Groovy script RCE",
-        "affected": "Elasticsearch < 1.4.3", "pattern": r"elasticsearch.*1\.[0-3]\.",
-        "remediation": "Upgrade to Elasticsearch 1.4.3+ or disable dynamic scripting",
-        "refs": ["https://nvd.nist.gov/vuln/detail/CVE-2015-1427"],
-    },
-    # MongoDB
-    {
-        "cve": "GENERAL-MONGO-NOAUTH", "service": "mongodb", "severity": "CRITICAL",
-        "cvss": 9.8, "description": "MongoDB exposed without authentication",
-        "affected": "MongoDB (default config)", "pattern": r"mongo",
-        "remediation": "Enable authentication, bind to localhost, use firewall rules",
-        "refs": ["https://docs.mongodb.com/manual/security/"],
-    },
-    # RDP
-    {
-        "cve": "CVE-2019-0708", "service": "rdp", "severity": "CRITICAL",
-        "cvss": 9.8, "description": "BlueKeep  -- RDP pre-auth RCE",
-        "affected": "Windows 7, Server 2008 R2 and earlier",
-        "pattern": r"(rdp|ms-wbt-server|microsoft terminal)",
-        "remediation": "Apply KB4499175 patch, enable NLA, restrict RDP access",
-        "refs": ["https://nvd.nist.gov/vuln/detail/CVE-2019-0708"],
-    },
-    # Telnet
-    {
-        "cve": "GENERAL-TELNET", "service": "telnet", "severity": "HIGH",
-        "cvss": 7.5, "description": "Telnet transmits credentials in cleartext",
-        "affected": "All telnet implementations",
-        "pattern": r"telnet",
-        "remediation": "Disable telnet and use SSH instead",
-        "refs": ["https://tools.ietf.org/html/rfc4251"],
-    },
-    # VNC
-    {
-        "cve": "CVE-2006-2369", "service": "vnc", "severity": "HIGH",
-        "cvss": 7.5, "description": "RealVNC authentication bypass",
-        "affected": "RealVNC 4.1.1 and earlier", "pattern": r"(vnc|rfb)",
-        "remediation": "Upgrade VNC, use SSH tunnel for VNC access",
-        "refs": ["https://nvd.nist.gov/vuln/detail/CVE-2006-2369"],
-    },
-]
-
-# General security checks (not CVE-specific)
-GENERAL_CHECKS = [
-    {
-        "check": "unencrypted_service",
-        "ports": [21, 23, 80, 110, 143, 25],
-        "severity": "MEDIUM",
-        "description": "Unencrypted service  -- credentials transmitted in cleartext",
-        "remediation": "Use encrypted alternatives (SFTP, SSH, HTTPS, IMAPS, etc.)",
-    },
-    {
-        "check": "database_exposed",
-        "ports": [3306, 5432, 27017, 6379, 9200, 1521, 1433],
-        "severity": "HIGH",
-        "description": "Database port exposed to network  -- potential direct access",
-        "remediation": "Restrict database access to application servers only (firewall rules)",
-    },
-    {
-        "check": "management_exposed",
-        "ports": [3389, 5900, 22, 23],
-        "severity": "MEDIUM",
-        "description": "Remote management service exposed  -- brute-force target",
-        "remediation": "Use VPN/jump box, implement MFA, restrict source IPs",
-    },
-]
-
-
-# ---------------------------------------------------------------------------
-# Port scanning & service detection
-# ---------------------------------------------------------------------------
-
-def scan_port(target: str, port: int, timeout: float = 2.0) -> ServiceInfo:
-    """Scan a single port and grab banner."""
-    service_name = WELL_KNOWN_PORTS.get(port, "unknown")
-
+def connect(host: str, port: int, timeout: float) -> Tuple[str, Optional[socket.socket]]:
     try:
-        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        sock.settimeout(timeout)
-        result = sock.connect_ex((target, port))
-
-        if result == 0:
-            banner = _grab_banner(sock, port)
-            version = _extract_version(banner, service_name) if banner else None
-            sock.close()
-            return ServiceInfo(
-                port=port, protocol="tcp", service=service_name,
-                version=version, banner=banner, state="open",
-            )
-        sock.close()
-        return ServiceInfo(port=port, protocol="tcp", service=service_name,
-                          version=None, banner=None, state="closed")
-
-    except socket.timeout:
-        return ServiceInfo(port=port, protocol="tcp", service=service_name,
-                          version=None, banner=None, state="filtered")
-    except (OSError, ConnectionError):
-        return ServiceInfo(port=port, protocol="tcp", service=service_name,
-                          version=None, banner=None, state="closed")
-
-
-def _grab_banner(sock: socket.socket, port: int) -> Optional[str]:
-    """Grab service banner."""
-    try:
-        sock.settimeout(3.0)
-        if port in (80, 8080, 8443, 443):
-            sock.sendall(b"HEAD / HTTP/1.0\r\nHost: target\r\n\r\n")
-        elif port == 25:
-            pass
-        elif port in (21, 22, 110, 143):
-            pass
-        else:
-            sock.sendall(b"\r\n")
-        banner = sock.recv(1024).decode('utf-8', errors='replace').strip()
-        return banner[:500] if banner else None
-    except (socket.timeout, OSError):
-        return None
-
-
-def _extract_version(banner: str, service: str) -> Optional[str]:
-    """Extract software version from banner."""
-    if not banner:
-        return None
-
-    patterns = [
-        r'(OpenSSH[_\s][\d.p]+)',
-        r'(Apache/[\d.]+)',
-        r'(nginx/[\d.]+)',
-        r'(Microsoft-IIS/[\d.]+)',
-        r'(MySQL\s+[\d.]+)',
-        r'(PostgreSQL\s+[\d.]+)',
-        r'(Redis\s+[\d.]+)',
-        r'(ProFTPD\s+[\d.]+)',
-        r'(vsftpd\s+[\d.]+)',
-        r'(Server:\s*\S+)',
-    ]
-
-    for pattern in patterns:
-        match = re.search(pattern, banner, re.IGNORECASE)
-        if match:
-            return match.group(1).strip()
-
-    return None
-
-
-def check_host_alive(target: str) -> bool:
-    """Check if host is alive via TCP connect on common ports."""
-    for port in [80, 443, 22, 21]:
-        try:
-            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            sock.settimeout(2)
-            result = sock.connect_ex((target, port))
-            sock.close()
-            if result == 0:
-                return True
-        except Exception:
-            continue
-    return False
-
-
-# ---------------------------------------------------------------------------
-# Vulnerability matching
-# ---------------------------------------------------------------------------
-
-def find_vulnerabilities(services: List[ServiceInfo]) -> List[Vulnerability]:
-    """Match discovered services against vulnerability database."""
-    vulns: List[Vulnerability] = []
-    seen_cves: Set[str] = set()
-
-    for svc in services:
-        if svc.state != "open":
-            continue
-
-        # Check against CVE database
-        for vuln_entry in VULN_DATABASE:
-            if vuln_entry["cve"] in seen_cves:
-                continue
-
-            # Match by service name
-            if vuln_entry["service"] not in svc.service:
-                continue
-
-            # Match by version pattern in banner
-            banner_text = (svc.banner or "") + " " + (svc.version or "")
-            if re.search(vuln_entry["pattern"], banner_text, re.IGNORECASE):
-                vulns.append(Vulnerability(
-                    cve_id=vuln_entry["cve"],
-                    service=f"{svc.service} (port {svc.port})",
-                    severity=vuln_entry["severity"],
-                    cvss_score=vuln_entry["cvss"],
-                    description=vuln_entry["description"],
-                    affected_versions=vuln_entry["affected"],
-                    remediation=vuln_entry["remediation"],
-                    references=vuln_entry["refs"],
-                ))
-                seen_cves.add(vuln_entry["cve"])
-
-        # General security checks
-        for check in GENERAL_CHECKS:
-            if svc.port in check["ports"]:
-                check_id = f"{check['check']}_{svc.port}"
-                if check_id not in seen_cves:
-                    vulns.append(Vulnerability(
-                        cve_id=check["check"].upper(),
-                        service=f"{svc.service} (port {svc.port})",
-                        severity=check["severity"],
-                        cvss_score=5.0 if check["severity"] == "MEDIUM" else 7.0,
-                        description=check["description"],
-                        affected_versions="Any",
-                        remediation=check["remediation"],
-                        references=[],
-                    ))
-                    seen_cves.add(check_id)
-
-    return sorted(vulns, key=lambda v: v.cvss_score, reverse=True)
-
-
-# ---------------------------------------------------------------------------
-# Scanner orchestrator
-# ---------------------------------------------------------------------------
-
-def run_scan(target: str, ports: List[int], threads: int = 50,
-             timeout: float = 2.0) -> ScanResult:
-    """Execute full vulnerability scan."""
-
-    # Resolve target
-    try:
-        ip_address = socket.gethostbyname(target)
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
     except socket.gaierror:
-        print(f"  Error: Could not resolve target: {target}")
-        sys.exit(1)
-
-    print(f"\n  Target    : {target} ({ip_address})")
-    print(f"  Ports     : {len(ports)}")
-
-    # Host alive check
-    print("  Host check: ", end="", flush=True)
-    alive = check_host_alive(ip_address)
-    print(f"{'alive' if alive else 'no response'}")
-
-    scan_start = datetime.now().isoformat()
-    start_time = time.perf_counter()
-
-    # Port scan
-    print(f"  Scanning ports", end="", flush=True)
-    services: List[ServiceInfo] = []
-    progress_lock = threading.Lock()
-    scanned = [0]
-
-    def scan_one(port: int) -> ServiceInfo:
-        result = scan_port(ip_address, port, timeout)
-        with progress_lock:
-            scanned[0] += 1
-            if scanned[0] % max(1, len(ports) // 10) == 0:
-                print(".", end="", flush=True)
-        return result
-
-    with ThreadPoolExecutor(max_workers=min(threads, len(ports))) as executor:
-        futures = {executor.submit(scan_one, port): port for port in ports}
-        for future in as_completed(futures):
-            result = future.result()
-            if result.state == "open":
-                services.append(result)
-
-    services.sort(key=lambda s: s.port)
-    print(f" done ({len(services)} open)\n")
-
-    # Vulnerability matching
-    print("  Matching vulnerabilities...", flush=True)
-    vulnerabilities = find_vulnerabilities(services)
-
-    elapsed = time.perf_counter() - start_time
-    scan_end = datetime.now().isoformat()
-
-    # Risk summary
-    risk_summary = {"CRITICAL": 0, "HIGH": 0, "MEDIUM": 0, "LOW": 0, "INFO": 0}
-    for v in vulnerabilities:
-        risk_summary[v.severity] = risk_summary.get(v.severity, 0) + 1
-
-    if risk_summary["CRITICAL"] > 0:
-        overall = "CRITICAL"
-    elif risk_summary["HIGH"] > 0:
-        overall = "HIGH"
-    elif risk_summary["MEDIUM"] > 0:
-        overall = "MEDIUM"
-    elif risk_summary["LOW"] > 0:
-        overall = "LOW"
-    else:
-        overall = "INFO"
-
-    # Recommendations
-    recommendations = _generate_recommendations(services, vulnerabilities)
-
-    return ScanResult(
-        target=target, ip_address=ip_address,
-        scan_start=scan_start, scan_end=scan_end,
-        duration_seconds=round(elapsed, 2),
-        host_alive=alive,
-        services=services,
-        vulnerabilities=vulnerabilities,
-        risk_summary=risk_summary,
-        overall_risk=overall,
-        recommendations=recommendations,
-    )
+        return "error", None
+    fam, _, _, _, addr = infos[0]
+    s = socket.socket(fam, socket.SOCK_STREAM)
+    s.settimeout(timeout)
+    try:
+        s.connect(addr)
+        return "open", s
+    except ConnectionRefusedError:
+        s.close()
+        return "closed", None          # RST received: host up, port closed
+    except (socket.timeout, OSError) as exc:
+        s.close()
+        if isinstance(exc, OSError) and exc.errno in (errno.ECONNREFUSED, 10061):
+            return "closed", None
+        return "filtered", None        # no answer: firewall drop (or host down)
 
 
-def _generate_recommendations(services: List[ServiceInfo],
-                               vulns: List[Vulnerability]) -> List[str]:
-    """Generate actionable recommendations."""
-    recs = []
+def _recv(s: socket.socket, n: int = 4096, timeout: float = 2.0) -> bytes:
+    s.settimeout(timeout)
+    try:
+        return s.recv(n)
+    except (socket.timeout, OSError):
+        return b""
 
-    open_ports = {s.port for s in services}
 
-    if any(v.severity == "CRITICAL" for v in vulns):
-        recs.append("URGENT: Patch critical vulnerabilities immediately")
+def http_head(host: str, port: int, tls: bool, timeout: float, path: str = "/", method: str = "GET") -> Optional[Tuple[int, Dict[str, str], str]]:
+    st, s = connect(host, port, timeout)
+    if st != "open":
+        return None
+    try:
+        if tls:
+            ctx = ssl.create_default_context()
+            ctx.check_hostname, ctx.verify_mode = False, ssl.CERT_NONE   # scanning, not trusting
+            s = ctx.wrap_socket(s, server_hostname=host)
+        s.sendall(f"{method} {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: vuln-scanner/2\r\n"
+                  "Accept: */*\r\nConnection: close\r\n\r\n".encode())
+        data = b""
+        while len(data) < 65536:
+            chunk = _recv(s, 8192, timeout)
+            if not chunk:
+                break
+            data += chunk
+        head, _, body = data.partition(b"\r\n\r\n")
+        lines = head.decode("latin-1").split("\r\n")
+        m = re.match(r"HTTP/\d(?:\.\d)? (\d{3})", lines[0] if lines else "")
+        if not m:
+            return None
+        hdrs = {}
+        for ln in lines[1:]:
+            k, _, v = ln.partition(":")
+            hdrs[k.strip().lower()] = v.strip()
+        return int(m.group(1)), hdrs, body.decode("utf-8", "replace")
+    except (ssl.SSLError, OSError):
+        return None
+    finally:
+        s.close()
 
-    if 23 in open_ports:
-        recs.append("Disable Telnet and replace with SSH")
-    if 21 in open_ports:
-        recs.append("Replace FTP with SFTP or FTPS")
-    if {3306, 5432, 27017, 6379, 9200} & open_ports:
-        recs.append("Restrict database ports to internal networks only")
-    if 3389 in open_ports:
-        recs.append("Secure RDP with NLA, MFA, and source IP restrictions")
-    if 80 in open_ports and 443 not in open_ports:
-        recs.append("Enable HTTPS and redirect HTTP traffic")
 
-    recs.append("Re-scan after applying patches to verify remediation")
+def detect_products(text: str) -> List[Tuple[str, Optional[str]]]:
+    found = []
+    for prod, pat in PRODUCT_PATTERNS:
+        m = re.search(pat, text, re.M)
+        if m:
+            found.append((prod, m.group(1) if m.groups() else None))
+    return found
 
-    return recs
+
+def _redis_probe(s: socket.socket, svc: Service, timeout: float) -> bytes:
+    """PING; if +PONG the server runs commands without AUTH, then INFO server for the version."""
+    s.sendall(b"PING\r\n")
+    r = _recv(s, 256, timeout)
+    if r.startswith(b"+PONG"):
+        svc.extra["unauthenticated"] = "yes"
+        s.sendall(b"INFO server\r\n")
+        info = b""
+        for _ in range(5):
+            chunk = _recv(s, 8192, timeout)
+            if not chunk:
+                break
+            info += chunk
+            if b"redis_version" in info and info.endswith(b"\r\n"):
+                break
+        return info
+    if b"NOAUTH" in r or b"Authentication required" in r:
+        svc.extra["unauthenticated"] = "no"
+    return r
+
+
+def probe(host: str, port: int, timeout: float) -> Service:
+    st, s = connect(host, port, timeout)
+    svc = Service(port, st)
+    if st != "open":
+        return svc
+    try:
+        # Why: HTTP/TLS servers never speak first; skip the passive wait there.
+        passive = port not in HTTP_PORTS and port not in TLS_PORTS and port not in (6379, 11211)
+        banner = _recv(s, 4096, min(timeout, 2.5)) if passive else b""
+        if port == 6379:
+            svc.name = "redis"
+            banner = _redis_probe(s, svc, timeout)
+        elif not banner and port == 11211:
+            s.sendall(b"version\r\n")
+            banner = _recv(s, 256, timeout)
+            if banner.startswith(b"VERSION"):
+                svc.name, svc.product, svc.version = "memcached", "memcached", banner.split()[1].decode()
+                svc.extra["unauthenticated"] = "yes"
+        svc.banner = banner.decode("latin-1", "replace").strip()[:300] if banner else None
+    finally:
+        s.close()
+
+    text = svc.banner or ""
+    if text.startswith("SSH-"):
+        svc.name = "ssh"
+    elif text[:3] in ("220", "421") and "FTP" in text.upper():
+        svc.name = "ftp"
+    elif text.startswith("220") and ("SMTP" in text.upper() or "ESMTP" in text):
+        svc.name = "smtp"
+    elif text.startswith("+OK"):
+        svc.name = "pop3"
+    elif text.startswith("* OK"):
+        svc.name = "imap"
+    elif port == 3306 and svc.banner:
+        # MySQL greeting: 3-byte length, seq, protocol 0x0a, NUL-terminated version
+        svc.name = "mysql"
+        m = re.search(r"\n([\w.\-]+)\x00", text)
+        if m:
+            svc.banner = m.group(1)
+            text = m.group(1)
+
+    if not svc.banner and (port in HTTP_PORTS or port in TLS_PORTS or svc.name == "unknown"):
+        for tls in ((port in TLS_PORTS, not (port in TLS_PORTS))):
+            r = http_head(host, port, tls, timeout)
+            if r:
+                code, hdrs, body = r
+                svc.name, svc.tls = ("https" if tls else "http"), tls
+                svc.banner = " ".join(filter(None, [hdrs.get("server"), hdrs.get("x-powered-by")])) or f"HTTP {code}"
+                text = svc.banner + "\n" + body[:2000]
+                if '"ApiVersion"' in body and '"Version"' in body:            # Docker Engine API
+                    svc.name, svc.extra["docker_api"] = "docker-api", "unauthenticated"
+                    m = re.search(r'"Version"\s*:\s*"([^"]+)"', body)
+                    svc.product, svc.version = "docker", m.group(1) if m else None
+                elif '"cluster_name"' in body and '"lucene_version"' in body:  # Elasticsearch
+                    svc.name, svc.extra["elasticsearch"] = "elasticsearch", "unauthenticated"
+                    m = re.search(r'"number"\s*:\s*"([^"]+)"', body)
+                    svc.product, svc.version = "elasticsearch", m.group(1) if m else None
+                elif port == 2379:
+                    v = http_head(host, port, tls, timeout, "/version")
+                    if v and "etcdserver" in v[2]:
+                        svc.name, svc.extra["etcd"] = "etcd", "unauthenticated"
+                        m = re.search(r'"etcdserver"\s*:\s*"([^"]+)"', v[2])
+                        svc.product, svc.version = "etcd", m.group(1) if m else None
+                break
+    if svc.name == "unknown" and not svc.banner:
+        # Silent, non-HTTP service: try Redis (a harmless PING) before giving up.
+        _, s2 = connect(host, port, timeout)
+        if s2:
+            try:
+                r = _redis_probe(s2, svc, timeout)
+                if r.startswith(b"-NOAUTH") or svc.extra.get("unauthenticated"):
+                    svc.name = "redis"
+                    svc.banner = r.decode("latin-1", "replace").strip()[:300]
+                    text = svc.banner
+            finally:
+                s2.close()
+    if not svc.product:
+        prods = detect_products(text)
+        if prods:
+            svc.product, svc.version = prods[0]
+            for p, v in prods[1:]:
+                svc.extra[f"also:{p}"] = v or ""
+    return svc
 
 
 # ---------------------------------------------------------------------------
-# Port parsing
+# Analysis
 # ---------------------------------------------------------------------------
+def match_rules(product: str, version: Optional[str], port: Optional[int] = None) -> List[Finding]:
+    out: List[Finding] = []
+    if not version:
+        return out
+    for r in RULES:
+        if r["product"] != product:
+            continue
+        if any(in_range(version, lo, fx, last) for lo, fx, last in r["ranges"]):
+            out.append(Finding(port, r["sev"], r["title"], r["cve"], r["cvss"], product, version,
+                               f"{product} {version} is within the affected range", r["fix"]))
+    for prod, lo, fixed, msg in EOL:
+        if prod == product and in_range(version, lo, fixed):
+            out.append(Finding(port, "HIGH", "End-of-life software", None, None, product, version, msg,
+                               "Upgrade to a supported release line"))
+    return out
 
-def parse_ports(port_str: str) -> List[int]:
-    """Parse port specification."""
-    ports: Set[int] = set()
-    for part in port_str.split(','):
-        part = part.strip()
-        if '-' in part:
-            start, end = part.split('-', 1)
-            for p in range(int(start), int(end) + 1):
-                if 1 <= p <= 65535:
-                    ports.add(p)
-        else:
-            p = int(part)
-            if 1 <= p <= 65535:
-                ports.add(p)
-    return sorted(ports)
+
+def analyse(services: List[Service]) -> List[Finding]:
+    fs: List[Finding] = []
+    for s in services:
+        if s.state != "open":
+            continue
+        if s.product:
+            fs += match_rules(s.product, s.version, s.port)
+        for k, v in s.extra.items():
+            if k.startswith("also:"):
+                fs += match_rules(k[5:], v, s.port)
+        if s.name == "redis" and s.extra.get("unauthenticated") == "yes":
+            fs.append(Finding(s.port, "CRITICAL", "Redis accepts commands without authentication",
+                              evidence="PING -> +PONG", confidence="confirmed",
+                              remediation="Set requirepass/ACLs, enable protected-mode, bind to localhost/private IPs"))
+        if s.extra.get("docker_api"):
+            fs.append(Finding(s.port, "CRITICAL", "Docker Engine API exposed without authentication",
+                              evidence="GET / returned Docker version JSON", confidence="confirmed",
+                              remediation="Never expose 2375; use the unix socket or mTLS on 2376 (= root on host)"))
+        if s.extra.get("elasticsearch"):
+            fs.append(Finding(s.port, "HIGH", "Elasticsearch reachable without authentication",
+                              evidence="GET / returned cluster info", confidence="confirmed",
+                              remediation="Enable xpack security / TLS; restrict network access"))
+        if s.extra.get("etcd"):
+            fs.append(Finding(s.port, "HIGH", "etcd reachable without client auth (may hold K8s secrets)",
+                              evidence="GET /version answered", confidence="confirmed",
+                              remediation="Require client certificates; firewall 2379/2380"))
+        if s.name == "memcached":
+            fs.append(Finding(s.port, "MEDIUM", "Memcached exposed (data leak, UDP amplification)",
+                              evidence=s.banner or "", confidence="confirmed",
+                              remediation="Bind to localhost; disable UDP (-U 0)"))
+        if s.port in EXPOSURE:
+            sev, title, fix = EXPOSURE[s.port]
+            fs.append(Finding(s.port, sev, title, evidence=f"port {s.port} open", remediation=fix,
+                              confidence="exposure"))
+    return fs
 
 
 # ---------------------------------------------------------------------------
-# Reporting
+# Online enrichment
 # ---------------------------------------------------------------------------
+def _get_json(url: str, headers: Optional[Dict[str, str]] = None, timeout: float = 20) -> Optional[dict]:
+    req = urllib.request.Request(url, headers={"User-Agent": "vuln-scanner/2", **(headers or {})})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return json.loads(r.read())
+    except (OSError, ValueError):
+        return None
 
-def print_report(result: ScanResult) -> None:
-    print("=== Vulnerability Scanner Report ===\n")
 
-    risk_icon = {"CRITICAL": "[!]", "HIGH": "[!]", "MEDIUM": "[*]",
-                "LOW": "[+]", "INFO": "[i]"}.get(result.overall_risk, "[ ]")
+def nvd_lookup(product: str, version: str, limit: int = 20) -> List[Finding]:
+    """NVD CVE API 2.0 with virtualMatchString (matches CPE ranges, not only exact CPEs)."""
+    if product not in CPE:
+        return []
+    clean = re.sub(r"p\d+$", "", version) if product == "openssh" else version
+    vms = f"cpe:2.3:a:{CPE[product]}:{clean}"
+    hdr = {"apiKey": os.environ["NVD_API_KEY"]} if os.environ.get("NVD_API_KEY") else {}
+    data = _get_json("https://services.nvd.nist.gov/rest/json/cves/2.0?" +
+                     urllib.parse.urlencode({"virtualMatchString": vms, "resultsPerPage": 200}), hdr)
+    if not data:
+        return []
+    out = []
+    for item in data.get("vulnerabilities", []):
+        c = item["cve"]
+        if c.get("vulnStatus") == "Rejected":
+            continue
+        score, sev = None, "MEDIUM"
+        for key in ("cvssMetricV31", "cvssMetricV40", "cvssMetricV30"):
+            if c.get("metrics", {}).get(key):
+                d = c["metrics"][key][0]["cvssData"]
+                score, sev = d.get("baseScore"), d.get("baseSeverity", "MEDIUM")
+                break
+        desc = next((d["value"] for d in c.get("descriptions", []) if d["lang"] == "en"), "")
+        out.append(Finding(None, sev if sev in ("CRITICAL", "HIGH", "MEDIUM", "LOW") else "MEDIUM",
+                           desc[:140], c["id"], score, product, version, "NVD CPE match",
+                           "See NVD advisory", "nvd"))
+    out.sort(key=lambda f: -(f.cvss or 0))
+    return out[:limit]
 
-    print(f"  Target       : {result.target} ({result.ip_address})")
-    print(f"  Host Status  : {'Alive' if result.host_alive else 'No response'}")
-    print(f"  Duration     : {result.duration_seconds}s")
-    print(f"  Overall Risk : {risk_icon} {result.overall_risk}")
-    print(f"  Open Ports   : {len(result.services)}")
-    print(f"  Vulnerabilities: {len(result.vulnerabilities)}")
-    print(f"  Risk Breakdown: {result.risk_summary}")
-    print()
 
-    # Services
-    if result.services:
-        print("  Discovered Services:")
-        print(f"    {'Port':<8} {'Service':<15} {'Version':<30} {'Banner'}")
-        print(f"    {'─'*8} {'─'*15} {'─'*30} {'─'*30}")
-        for svc in result.services:
-            ver = svc.version or ""
-            banner = (svc.banner or "")[:40]
-            print(f"    {svc.port:<8} {svc.service:<15} {ver:<30} {banner}")
-        print()
-
-    # Vulnerabilities
-    if result.vulnerabilities:
-        print("  Vulnerabilities Found:")
-        for v in result.vulnerabilities:
-            icon = {"CRITICAL": "[!]", "HIGH": "[!]", "MEDIUM": "[*]",
-                    "LOW": "[+]"}.get(v.severity, "[ ]")
-            print(f"\n    {icon} [{v.severity}] {v.cve_id} (CVSS: {v.cvss_score})")
-            print(f"       Service    : {v.service}")
-            print(f"       Description: {v.description}")
-            print(f"       Affected   : {v.affected_versions}")
-            print(f"       Fix        : {v.remediation}")
-            if v.references:
-                print(f"       Reference  : {v.references[0]}")
-        print()
-    else:
-        print("  [OK] No known vulnerabilities detected.\n")
-
-    # Recommendations
-    if result.recommendations:
-        print("  Recommendations:")
-        for i, rec in enumerate(result.recommendations, 1):
-            print(f"    {i}. {rec}")
-        print()
-
-    print("  Security Notes:")
-    print("    - This scanner uses a curated CVE subset; not comprehensive")
-    print("    - Version detection is banner-based and may be inaccurate")
-    print("    - Always verify findings manually before patching")
-    print("    - For production: use OpenVAS, Nessus, or Qualys")
-    print("    - Scan with authorization only  -- unauthorized scanning is illegal")
+def enrich(findings: List[Finding]) -> None:
+    cves = sorted({f.cve for f in findings if f.cve})
+    if not cves:
+        return
+    kev = _get_json("https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json")
+    kev_ids = {v["cveID"] for v in (kev or {}).get("vulnerabilities", [])}
+    epss: Dict[str, float] = {}
+    for i in range(0, len(cves), 100):
+        d = _get_json("https://api.first.org/data/v1/epss?cve=" + ",".join(cves[i:i + 100]))
+        for row in (d or {}).get("data", []):
+            epss[row["cve"]] = float(row["epss"])
+    for f in findings:
+        if f.cve:
+            f.kev = f.cve in kev_ids
+            f.epss = epss.get(f.cve)
+            if f.kev and f.severity in ("MEDIUM", "LOW"):
+                f.severity = "HIGH"      # Why: known exploitation trumps base score
 
 
 # ---------------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------------
+SEV_ORDER = {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "LOW": 3, "INFO": 4}
+
+
+def parse_ports(spec: str) -> List[int]:
+    ports = set()
+    for part in spec.split(","):
+        part = part.strip()
+        if "-" in part:
+            a, b = part.split("-", 1)
+            ports.update(range(int(a), int(b) + 1))
+        elif part:
+            ports.add(int(part))
+    bad = [p for p in ports if not 0 < p < 65536]
+    if bad:
+        raise ValueError(f"Invalid port(s): {bad[:5]}")
+    return sorted(ports)
+
+
+def print_findings(findings: List[Finding]) -> None:
+    for f in sorted(findings, key=lambda x: (SEV_ORDER.get(x.severity, 9), -(x.epss or 0), -(x.cvss or 0))):
+        tags = " ".join(filter(None, [f.cve, f"CVSS {f.cvss}" if f.cvss else None,
+                                      "KEV" if f.kev else None, f"EPSS {f.epss:.1%}" if f.epss is not None else None]))
+        loc = f"port {f.port}" if f.port else (f"{f.product} {f.version}" if f.product else "")
+        print(f"  [{f.severity}] {loc}: {f.title}")
+        if tags:
+            print(f"      {tags}  ({f.confidence})")
+        if f.evidence:
+            print(f"      evidence: {f.evidence}")
+        if f.remediation:
+            print(f"      fix: {f.remediation}")
+
 
 def main() -> None:
-    parser = argparse.ArgumentParser(
-        description="Scan hosts for vulnerabilities with service detection and CVE lookup",
-    )
-    parser.add_argument("--target", required=True, help="Target IP or hostname")
-    parser.add_argument("--ports", default=None,
-                        help="Port spec: '80,443' or '1-1024' (default: common ports)")
-    parser.add_argument("--threads", type=int, default=50,
-                        help="Scan threads (default: 50)")
-    parser.add_argument("--timeout", type=float, default=2.0,
-                        help="Port timeout (default: 2.0s)")
-    parser.add_argument("--deep", action="store_true",
-                        help="Deep scan: ports 1-1024")
-    parser.add_argument("--output-csv", help="Export to CSV")
-    parser.add_argument("--output-json", help="Write JSON report")
+    ap = argparse.ArgumentParser(description="Network vulnerability scanner with precise CVE matching")
+    ap.add_argument("--target", help="Host or IP (IPv4/IPv6)")
+    ap.add_argument("--ports", help="e.g. 22,80,443 or 1-1024 (default: curated common ports)")
+    ap.add_argument("--threads", type=int, default=64)
+    ap.add_argument("--timeout", type=float, default=2.0)
+    ap.add_argument("--check", action="append", metavar="'PRODUCT VERSION'",
+                    help="Offline lookup, e.g. --check 'openssh 9.3p1' (repeatable)")
+    ap.add_argument("--online", action="store_true", help="Query NVD + CISA KEV + EPSS")
+    ap.add_argument("--show-closed", action="store_true")
+    ap.add_argument("--output-json")
+    ap.add_argument("--output-csv")
+    ap.add_argument("--deep", action="store_true", help=argparse.SUPPRESS)  # v1 compatibility
+    a = ap.parse_args()
+    if not a.target and not a.check:
+        ap.error("--target or --check required")
 
-    args = parser.parse_args()
+    services: List[Service] = []
+    findings: List[Finding] = []
+    t0 = time.time()
+    if a.check:
+        for item in a.check:
+            prod, _, ver = item.strip().partition(" ")
+            prod = prod.lower().replace("httpd", "apache").replace("http_server", "apache")
+            fs = match_rules(prod, ver.strip())
+            if a.online:
+                known = {f.cve for f in fs}
+                fs += [f for f in nvd_lookup(prod, ver.strip()) if f.cve not in known]
+            findings += fs
+            print(f"  {prod} {ver}: {len(fs)} finding(s)")
+    if a.target:
+        try:
+            ports = parse_ports(a.ports) if a.ports else COMMON_PORTS
+        except ValueError as exc:
+            ap.error(str(exc))
+        print(f"=== Vulnerability scan: {a.target} ({len(ports)} ports) ===")
+        with ThreadPoolExecutor(max_workers=a.threads) as ex:
+            services = list(ex.map(lambda p: probe(a.target, p, a.timeout), ports))
+        open_s = [s for s in services if s.state == "open"]
+        filtered = sum(1 for s in services if s.state == "filtered")
+        print(f"  {len(open_s)} open, {filtered} filtered, {len(services) - len(open_s) - filtered} closed\n")
+        for s in services:
+            if s.state == "open" or a.show_closed:
+                pv = f"{s.product or ''} {s.version or ''}".strip()
+                print(f"  {s.port:>5}/tcp {s.state:<8} {s.name:<14} {pv:<24} {' '.join((s.banner or '').split())[:60]}")
+        findings += analyse(services)
+        if a.online:
+            seen = set()
+            for s in open_s:
+                if s.product and s.version and (s.product, s.version) not in seen:
+                    seen.add((s.product, s.version))
+                    known = {f.cve for f in findings}
+                    for f in nvd_lookup(s.product, s.version):
+                        if f.cve not in known:
+                            f.port = s.port
+                            findings.append(f)
+    if a.online:
+        enrich(findings)
 
-    if args.ports:
-        ports = parse_ports(args.ports)
-    elif args.deep:
-        ports = list(range(1, 1025))
-    else:
-        ports = DEFAULT_SCAN_PORTS
+    print(f"\n=== Findings ({len(findings)}) ===")
+    print_findings(findings)
+    print(f"\n  Completed in {time.time() - t0:.1f}s. Version matches need verification "
+          "(distros backport fixes).")
 
-    result = run_scan(args.target, ports, args.threads, args.timeout)
-    print_report(result)
-
-    if args.output_csv:
-        with open(args.output_csv, "w", newline="", encoding="utf-8") as f:
-            writer = csv.writer(f)
-            writer.writerow(["CVE", "Service", "Severity", "CVSS", "Description", "Remediation"])
-            for v in result.vulnerabilities:
-                writer.writerow([v.cve_id, v.service, v.severity, v.cvss_score,
-                               v.description, v.remediation])
-        print(f"  CSV report written to {args.output_csv}")
-
-    if args.output_json:
-        with open(args.output_json, "w", encoding="utf-8") as f:
-            json.dump(asdict(result), f, indent=2, default=str)
-        print(f"  JSON report written to {args.output_json}")
+    if a.output_json:
+        with open(a.output_json, "w", encoding="utf-8") as f:
+            json.dump({"target": a.target, "scanned_at": datetime.now(timezone.utc).isoformat(),
+                       "services": [asdict(s) for s in services],
+                       "findings": [asdict(x) for x in findings]}, f, indent=2)
+    if a.output_csv:
+        with open(a.output_csv, "w", newline="", encoding="utf-8") as f:
+            w = csv.DictWriter(f, fieldnames=list(asdict(Finding(None, "", "")).keys()))
+            w.writeheader()
+            for x in findings:
+                w.writerow(asdict(x))
+    sys.exit(1 if any(f.severity in ("CRITICAL", "HIGH") for f in findings) else 0)
 
 
 if __name__ == "__main__":

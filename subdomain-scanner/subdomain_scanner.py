@@ -1,38 +1,41 @@
 """
-Subdomain Scanner
+Subdomain Scanner (v2)
 ======================================================
-A comprehensive CLI tool for discovering subdomains using DNS resolution,
-brute-force enumeration, and passive techniques.
+Discovers subdomains via DNS brute force and Certificate Transparency, resolves
+real CNAME chains with a built-in DNS client, filters wildcard DNS, and flags
+subdomain-takeover candidates.
 
 Why this tool exists (security reasoning):
-  Subdomain enumeration is a critical reconnaissance step. Each subdomain
-  is a potential entry point  -- forgotten dev servers, staging environments,
-  and admin panels are common targets. Bug bounty programs and penetration
-  tests always begin with subdomain discovery.
+  Every forgotten subdomain is attack surface. The most damaging case is a
+  dangling CNAME: shop.example.com -> example.myshopify.com after the shop
+  was deleted. Anyone who claims that name on the provider now serves content
+  (and can set cookies, phish, or steal OAuth redirects) on your domain.
+  v1 used socket.getfqdn() and called the result a "CNAME" -- it is a reverse
+  lookup, so CNAMEs and takeovers were never actually detected.
 
 Features:
-  - DNS resolution (A, AAAA, CNAME records)
-  - Brute-force subdomain discovery with built-in wordlist
-  - Custom wordlist support
-  - Wildcard detection and filtering
-  - Multi-threaded scanning
-  - Duplicate removal
-  - IP address resolution
-  - CSV/TXT/JSON export
-  - Progress indicator
+  - Built-in DNS client (UDP, TCP fallback): A, AAAA, CNAME chains, NXDOMAIN
+    detection; choose resolvers with --resolver (default 1.1.1.1, 8.8.8.8)
+  - Passive discovery from Certificate Transparency logs (crt.sh) with --ct
+  - Wildcard detection with several random probes (IP set + CNAME set)
+  - Takeover checks: CNAME target NXDOMAIN (dangling) and HTTP fingerprints for
+    GitHub Pages, Heroku, S3, Azure, Shopify, Fastly, Zendesk, Pantheon, etc.
+    (fingerprints from the community "can-i-take-over-xyz" project)
+  - CSV / TXT / JSON output, exit code 1 on takeover candidates
 
 Usage:
   python subdomain_scanner.py --domain example.com
-  python subdomain_scanner.py --domain example.com --wordlist custom.txt
-  python subdomain_scanner.py --domain example.com --threads 50 --output-csv subs.csv
-  python subdomain_scanner.py --domain example.com --output-json report.json
+  python subdomain_scanner.py --domain example.com --ct --takeover
+  python subdomain_scanner.py --domain example.com --wordlist big.txt --resolver 9.9.9.9 --threads 50
+  python subdomain_scanner.py --domain example.com --ct --no-brute --output-json subs.json
 
 Limitations:
-  - DNS brute-force depends on wordlist quality
-  - Wildcard DNS may cause false positives
-  - No Certificate Transparency log integration (would need API)
-  - Rate limiting by DNS resolvers may slow scanning
-  - Does not check for subdomain takeover vulnerabilities
+  - Brute force only finds names in the wordlist; CT only finds names that
+    ever had a public certificate (wildcard certs hide individual hosts).
+  - Takeover fingerprints change as providers update error pages; a hit means
+    "verify manually", not "exploited". Never claim resources you don't own.
+  - Public resolvers may rate-limit large scans; use --delay or your own resolver.
+  - Only enumerate domains you own or have permission to test.
 """
 
 from __future__ import annotations
@@ -40,49 +43,20 @@ from __future__ import annotations
 import argparse
 import csv
 import json
-import os
+import secrets
 import socket
+import ssl
+import struct
 import sys
 import threading
 import time
-from collections import OrderedDict
-from concurrent.futures import ThreadPoolExecutor, as_completed
-from dataclasses import dataclass, asdict, field
-from datetime import datetime
+import urllib.parse
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import asdict, dataclass, field
 from typing import Dict, List, Optional, Set, Tuple
 
-
-# ---------------------------------------------------------------------------
-# Data model
-# ---------------------------------------------------------------------------
-@dataclass
-class SubdomainResult:
-    subdomain: str
-    ip_addresses: List[str]
-    cname: Optional[str]
-    is_alive: bool
-    response_time_ms: float
-
-
-@dataclass
-class ScanResult:
-    domain: str
-    scan_start: str
-    scan_end: str
-    duration_seconds: float
-    total_checked: int
-    total_found: int
-    wildcard_detected: bool
-    wildcard_ip: Optional[str]
-    subdomains: List[SubdomainResult]
-    statistics: Dict[str, object]
-
-
-# ---------------------------------------------------------------------------
-# Built-in wordlist
-# ---------------------------------------------------------------------------
-# A curated list of common subdomain prefixes used in enumeration.
-# Real tools use lists of 10,000-1,000,000+ entries.
+# Built-in wordlist (curated prefixes). Real engagements use 10k-1M+ entries.
 BUILTIN_WORDLIST = [
     # Common services
     "www", "mail", "ftp", "smtp", "pop", "imap", "webmail", "email",
@@ -137,278 +111,325 @@ BUILTIN_WORDLIST = [
 ]
 
 
-# ---------------------------------------------------------------------------
-# DNS resolution
-# ---------------------------------------------------------------------------
 
-def resolve_subdomain(subdomain: str, timeout: float = 3.0) -> SubdomainResult:
-    """
-    Resolve a subdomain via DNS lookup.
-    Returns IP addresses and checks if the host is alive.
-    """
-    start = time.perf_counter()
+# (cname suffix, service, HTTP fingerprint or None for "NXDOMAIN-only")
+TAKEOVER_FINGERPRINTS: List[Tuple[str, str, Optional[str]]] = [
+    (".github.io", "GitHub Pages", "There isn't a GitHub Pages site here"),
+    (".herokuapp.com", "Heroku", "no-such-app"),
+    (".herokudns.com", "Heroku", "no-such-app"),
+    (".s3.amazonaws.com", "AWS S3", "NoSuchBucket"),
+    (".s3-website", "AWS S3 website", "NoSuchBucket"),
+    (".amazonaws.com", "AWS S3", "NoSuchBucket"),
+    (".elasticbeanstalk.com", "AWS Elastic Beanstalk", None),
+    (".cloudfront.net", "AWS CloudFront", "The request could not be satisfied"),
+    (".azurewebsites.net", "Azure App Service", None),
+    (".cloudapp.net", "Azure Cloud Service", None),
+    (".cloudapp.azure.com", "Azure VM", None),
+    (".trafficmanager.net", "Azure Traffic Manager", None),
+    (".blob.core.windows.net", "Azure Blob", "The specified resource does not exist"),
+    (".azureedge.net", "Azure CDN", None),
+    (".azure-api.net", "Azure API Management", None),
+    (".myshopify.com", "Shopify", "Sorry, this shop is currently unavailable"),
+    (".fastly.net", "Fastly", "Fastly error: unknown domain"),
+    (".zendesk.com", "Zendesk", "Help Center Closed"),
+    (".pantheonsite.io", "Pantheon", "The gods are wise"),
+    (".domains.tumblr.com", "Tumblr", "Whatever you were looking for doesn't currently exist"),
+    (".readme.io", "ReadMe", "Project doesnt exist"),
+    (".bitbucket.io", "Bitbucket", "Repository not found"),
+    (".surge.sh", "Surge.sh", "project not found"),
+    (".ghost.io", "Ghost", "Domain error"),
+    (".helpscoutdocs.com", "HelpScout", "No settings were found for this company"),
+    (".unbouncepages.com", "Unbounce", "The requested URL was not found on this server"),
+    (".wordpress.com", "WordPress.com", "Do you want to register"),
+    (".netlify.app", "Netlify", "Not Found - Request ID"),
+    (".fly.dev", "Fly.io", None),
+    (".ngrok.io", "ngrok", "Tunnel"),
+]
 
+
+# ---------------------------------------------------------------------------
+# Minimal DNS client (RFC 1035)
+# ---------------------------------------------------------------------------
+QTYPE = {"A": 1, "NS": 2, "CNAME": 5, "MX": 15, "TXT": 16, "AAAA": 28}
+QTYPE_NAME = {v: k for k, v in QTYPE.items()}
+
+
+def _encode_name(name: str) -> bytes:
+    out = b""
+    for label in name.rstrip(".").split("."):
+        lb = label.encode("idna") if not label.isascii() else label.encode()
+        out += bytes([len(lb)]) + lb
+    return out + b"\x00"
+
+
+def _read_name(msg: bytes, off: int) -> Tuple[str, int]:
+    labels, jumped, end, hops = [], False, off, 0
+    while True:
+        ln = msg[off]
+        if ln & 0xC0 == 0xC0:                         # compression pointer
+            if not jumped:
+                end = off + 2
+            off = ((ln & 0x3F) << 8) | msg[off + 1]
+            jumped, hops = True, hops + 1
+            if hops > 20:
+                raise ValueError("DNS compression loop")
+            continue
+        if ln == 0:
+            if not jumped:
+                end = off + 1
+            break
+        labels.append(msg[off + 1:off + 1 + ln].decode("latin-1"))
+        off += 1 + ln
+    return ".".join(labels).lower(), end
+
+
+class DNSClient:
+    def __init__(self, resolvers: List[str], timeout: float = 2.5, retries: int = 2):
+        self.resolvers, self.timeout, self.retries = resolvers, timeout, retries
+
+    def _exchange(self, packet: bytes, server: str) -> bytes:
+        fam = socket.AF_INET6 if ":" in server else socket.AF_INET
+        with socket.socket(fam, socket.SOCK_DGRAM) as s:
+            s.settimeout(self.timeout)
+            s.sendto(packet, (server, 53))
+            data, _ = s.recvfrom(4096)
+        if data[2] & 0x02:                            # TC bit: retry over TCP
+            with socket.create_connection((server, 53), timeout=self.timeout) as t:
+                t.sendall(struct.pack(">H", len(packet)) + packet)
+                ln = struct.unpack(">H", t.recv(2))[0]
+                data = b""
+                while len(data) < ln:
+                    chunk = t.recv(ln - len(data))
+                    if not chunk:
+                        break
+                    data += chunk
+        return data
+
+    def query(self, name: str, qtype: str = "A") -> Tuple[str, List[Tuple[str, str, str]]]:
+        """Return (rcode_name, [(owner, type, data)])."""
+        last_err = "TIMEOUT"
+        for attempt in range(self.retries + 1):
+            server = self.resolvers[attempt % len(self.resolvers)]
+            qid = secrets.randbelow(65536)
+            pkt = struct.pack(">HHHHHH", qid, 0x0100, 1, 0, 0, 0) + _encode_name(name) + \
+                struct.pack(">HH", QTYPE[qtype], 1)
+            try:
+                msg = self._exchange(pkt, server)
+            except (socket.timeout, OSError):
+                continue
+            if len(msg) < 12 or struct.unpack(">H", msg[:2])[0] != qid:
+                continue
+            flags, qd, an = struct.unpack(">HHH", msg[2:8])
+            rcode = flags & 0x0F
+            if rcode == 2:                            # SERVFAIL: try another resolver
+                last_err = "SERVFAIL"
+                continue
+            off = 12
+            for _ in range(qd):
+                _, off = _read_name(msg, off)
+                off += 4
+            answers = []
+            for _ in range(an):
+                owner, off = _read_name(msg, off)
+                rtype, _, _, rdlen = struct.unpack(">HHIH", msg[off:off + 10])
+                off += 10
+                rdata = msg[off:off + rdlen]
+                if rtype == 1 and rdlen == 4:
+                    val = socket.inet_ntoa(rdata)
+                elif rtype == 28 and rdlen == 16:
+                    val = socket.inet_ntop(socket.AF_INET6, rdata)
+                elif rtype in (2, 5):
+                    val, _ = _read_name(msg, off)
+                elif rtype == 15:
+                    val, _ = _read_name(msg, off + 2)
+                elif rtype == 16:
+                    val = rdata[1:1 + rdata[0]].decode("utf-8", "replace") if rdata else ""
+                else:
+                    val = rdata.hex()
+                answers.append((owner, QTYPE_NAME.get(rtype, str(rtype)), val))
+                off += rdlen
+            return {0: "NOERROR", 3: "NXDOMAIN", 5: "REFUSED"}.get(rcode, f"RCODE{rcode}"), answers
+        return last_err, []
+
+
+# ---------------------------------------------------------------------------
+# Data model
+# ---------------------------------------------------------------------------
+@dataclass
+class Sub:
+    name: str
+    ips: List[str] = field(default_factory=list)
+    cname_chain: List[str] = field(default_factory=list)
+    source: str = "brute"
+    takeover: Optional[str] = None
+    takeover_severity: Optional[str] = None
+
+
+def resolve(dns: DNSClient, name: str) -> Tuple[str, Sub]:
+    rcode, ans = dns.query(name, "A")
+    sub = Sub(name)
+    sub.cname_chain = [d for _, t, d in ans if t == "CNAME"]
+    sub.ips = sorted({d for _, t, d in ans if t == "A"})
+    if rcode == "NOERROR" and not sub.ips:
+        _, ans6 = dns.query(name, "AAAA")
+        sub.ips = sorted({d for _, t, d in ans6 if t == "AAAA"})
+        sub.cname_chain = sub.cname_chain or [d for _, t, d in ans6 if t == "CNAME"]
+    return rcode, sub
+
+
+def detect_wildcard(dns: DNSClient, domain: str, probes: int = 3) -> Tuple[Set[str], Set[str]]:
+    ips, cnames = set(), set()
+    for _ in range(probes):
+        rc, s = resolve(dns, f"wc-{secrets.token_hex(6)}.{domain}")
+        if rc == "NOERROR":
+            ips.update(s.ips)
+            cnames.update(s.cname_chain[-1:])
+    return ips, cnames
+
+
+def ct_subdomains(domain: str, timeout: float = 40) -> Set[str]:
+    """Certificate Transparency via crt.sh (public, rate-limited; be patient)."""
+    url = "https://crt.sh/?" + urllib.parse.urlencode({"q": f"%.{domain}", "output": "json"})
+    req = urllib.request.Request(url, headers={"User-Agent": "subdomain-scanner/2"})
     try:
-        socket.setdefaulttimeout(timeout)
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            rows = json.loads(r.read())
+    except (OSError, ValueError) as exc:
+        print(f"  [!] crt.sh query failed: {exc}")
+        return set()
+    out = set()
+    for row in rows:
+        for n in str(row.get("name_value", "")).lower().split("\n"):
+            n = n.strip().lstrip("*.")
+            if n.endswith("." + domain) or n == domain:
+                out.add(n)
+    return out
 
-        # A record lookup
-        ips = []
+
+def http_body(host: str, timeout: float = 8) -> str:
+    for scheme in ("https", "http"):
+        ctx = ssl.create_default_context()
+        ctx.check_hostname, ctx.verify_mode = False, ssl.CERT_NONE   # takeover pages often have bad certs
         try:
-            results = socket.getaddrinfo(subdomain, None, socket.AF_INET)
-            ips = list(set(r[4][0] for r in results))
-        except socket.gaierror:
-            pass
-
-        # AAAA record
-        ipv6 = []
-        try:
-            results = socket.getaddrinfo(subdomain, None, socket.AF_INET6)
-            ipv6 = list(set(r[4][0] for r in results))
-        except socket.gaierror:
-            pass
-
-        all_ips = ips + ipv6
-        elapsed = (time.perf_counter() - start) * 1000
-
-        # CNAME detection (heuristic: if hostname resolves to different domain)
-        cname = None
-        try:
-            canonical = socket.getfqdn(subdomain)
-            if canonical != subdomain and '.' in canonical:
-                cname = canonical
-        except Exception:
-            pass
-
-        return SubdomainResult(
-            subdomain=subdomain,
-            ip_addresses=all_ips,
-            cname=cname,
-            is_alive=len(all_ips) > 0,
-            response_time_ms=round(elapsed, 2),
-        )
-
-    except Exception:
-        elapsed = (time.perf_counter() - start) * 1000
-        return SubdomainResult(
-            subdomain=subdomain,
-            ip_addresses=[],
-            cname=None,
-            is_alive=False,
-            response_time_ms=round(elapsed, 2),
-        )
+            req = urllib.request.Request(f"{scheme}://{host}/", headers={"User-Agent": "Mozilla/5.0"})
+            with urllib.request.urlopen(req, timeout=timeout, context=ctx) as r:
+                return r.read(100_000).decode("utf-8", "replace")
+        except urllib.error.HTTPError as e:
+            return e.read(100_000).decode("utf-8", "replace")
+        except (OSError, ValueError):
+            continue
+    return ""
 
 
-# ---------------------------------------------------------------------------
-# Wildcard detection
-# ---------------------------------------------------------------------------
-
-def detect_wildcard(domain: str) -> Tuple[bool, Optional[str]]:
-    """
-    Detect wildcard DNS by resolving a random subdomain.
-    Why: Wildcard DNS (*.example.com) resolves ALL subdomains to the same IP,
-    causing massive false positives. We detect and filter these.
-    """
-    import random
-    import string
-
-    random_prefix = ''.join(random.choices(string.ascii_lowercase, k=16))
-    random_sub = f"{random_prefix}.{domain}"
-
-    try:
-        socket.setdefaulttimeout(3)
-        results = socket.getaddrinfo(random_sub, None, socket.AF_INET)
-        wildcard_ip = results[0][4][0]
-        return True, wildcard_ip
-    except (socket.gaierror, socket.timeout, OSError):
-        return False, None
-
-
-# ---------------------------------------------------------------------------
-# Scanner
-# ---------------------------------------------------------------------------
-
-def run_scan(domain: str, wordlist: List[str], threads: int = 30,
-             timeout: float = 3.0) -> ScanResult:
-    """Execute subdomain scan with threading."""
-
-    print(f"\n  Domain    : {domain}")
-    print(f"  Wordlist  : {len(wordlist)} entries")
-    print(f"  Threads   : {threads}")
-
-    # Check wildcard
-    print("  Checking wildcard DNS...", end=" ", flush=True)
-    is_wildcard, wildcard_ip = detect_wildcard(domain)
-    if is_wildcard:
-        print(f"DETECTED (IP: {wildcard_ip})")
-        print("    Wildcard entries will be filtered out.")
-    else:
-        print("not detected")
-
-    scan_start = datetime.now().isoformat()
-    start_time = time.perf_counter()
-
-    # Build subdomain list
-    subdomains_to_check = [f"{prefix}.{domain}" for prefix in wordlist]
-
-    found: List[SubdomainResult] = []
-    progress_lock = threading.Lock()
-    checked = [0]
-
-    print(f"\n  Scanning", end="", flush=True)
-
-    def scan_one(subdomain: str) -> Optional[SubdomainResult]:
-        result = resolve_subdomain(subdomain, timeout)
-        with progress_lock:
-            checked[0] += 1
-            if checked[0] % max(1, len(subdomains_to_check) // 20) == 0:
-                print(".", end="", flush=True)
-        return result if result.is_alive else None
-
-    with ThreadPoolExecutor(max_workers=min(threads, len(subdomains_to_check))) as executor:
-        futures = {executor.submit(scan_one, sub): sub for sub in subdomains_to_check}
-        for future in as_completed(futures):
-            result = future.result()
-            if result:
-                # Filter wildcard
-                if is_wildcard and wildcard_ip:
-                    if wildcard_ip in result.ip_addresses and len(result.ip_addresses) == 1:
-                        continue  # Skip wildcard match
-                found.append(result)
-
-    elapsed = time.perf_counter() - start_time
-    scan_end = datetime.now().isoformat()
-    print(f" done ({elapsed:.1f}s)\n")
-
-    # Remove duplicates and sort
-    seen = set()
-    unique_found = []
-    for sub in sorted(found, key=lambda x: x.subdomain):
-        if sub.subdomain not in seen:
-            seen.add(sub.subdomain)
-            unique_found.append(sub)
-
-    # Statistics
-    ip_counter: Dict[str, int] = {}
-    for sub in unique_found:
-        for ip in sub.ip_addresses:
-            ip_counter[ip] = ip_counter.get(ip, 0) + 1
-
-    return ScanResult(
-        domain=domain,
-        scan_start=scan_start,
-        scan_end=scan_end,
-        duration_seconds=round(elapsed, 2),
-        total_checked=len(subdomains_to_check),
-        total_found=len(unique_found),
-        wildcard_detected=is_wildcard,
-        wildcard_ip=wildcard_ip,
-        subdomains=unique_found,
-        statistics={
-            "unique_ips": len(ip_counter),
-            "top_ips": sorted(ip_counter.items(), key=lambda x: -x[1])[:5],
-            "with_cname": sum(1 for s in unique_found if s.cname),
-        },
-    )
-
-
-# ---------------------------------------------------------------------------
-# Reporting
-# ---------------------------------------------------------------------------
-
-def print_report(result: ScanResult) -> None:
-    print("=== Subdomain Scanner Report ===\n")
-
-    print(f"  Domain          : {result.domain}")
-    print(f"  Duration        : {result.duration_seconds}s")
-    print(f"  Checked         : {result.total_checked} subdomains")
-    print(f"  Found           : {result.total_found} alive")
-    print(f"  Wildcard DNS    : {'Yes (' + result.wildcard_ip + ')' if result.wildcard_detected else 'No'}")
-    print()
-
-    if not result.subdomains:
-        print("  No subdomains found.\n")
-    else:
-        print(f"  {'Subdomain':<40} {'IP Address':<18} {'CNAME':<25} {'Time'}")
-        print(f"  {'─'*40} {'─'*18} {'─'*25} {'─'*8}")
-        for sub in result.subdomains:
-            ip_str = sub.ip_addresses[0] if sub.ip_addresses else "N/A"
-            cname_str = sub.cname[:24] if sub.cname else ""
-            print(f"  {sub.subdomain:<40} {ip_str:<18} {cname_str:<25} {sub.response_time_ms:>5.0f}ms")
-        print()
-
-    # Statistics
-    stats = result.statistics
-    print(f"  Statistics:")
-    print(f"    Unique IPs    : {stats.get('unique_ips', 0)}")
-    print(f"    With CNAME    : {stats.get('with_cname', 0)}")
-    if stats.get('top_ips'):
-        print(f"    Top IPs:")
-        for ip, count in stats['top_ips']:
-            print(f"      {ip}  -- {count} subdomain(s)")
-    print()
-
-    print("  Security Notes:")
-    print("    - Each subdomain is a potential attack surface")
-    print("    - Check discovered subdomains for outdated software/configurations")
-    print("    - Staging/dev subdomains often lack security controls")
-    print("    - CNAME records may indicate third-party services (subdomain takeover risk)")
-    print("    - Combine with port scanning and vulnerability assessment")
-    print("    - Use Certificate Transparency logs for passive enumeration")
+def check_takeover(dns: DNSClient, sub: Sub, fetch: bool) -> None:
+    if not sub.cname_chain:
+        return
+    target = sub.cname_chain[-1]
+    rc, _ = dns.query(target, "A")
+    svc = next(((s, fp) for suf, s, fp in TAKEOVER_FINGERPRINTS if ("." + target).endswith(suf) or suf in target), None)
+    if rc == "NXDOMAIN":
+        sub.takeover = (f"Dangling CNAME -> {target} (NXDOMAIN)" +
+                        (f"; {svc[0]} resources can often be re-registered" if svc else ""))
+        sub.takeover_severity = "HIGH" if svc else "MEDIUM"
+        return
+    if svc and svc[1] and fetch:
+        body = http_body(sub.name)
+        if svc[1].lower() in body.lower():
+            sub.takeover = f"{svc[0]} unclaimed-resource page served (fingerprint: '{svc[1]}')"
+            sub.takeover_severity = "HIGH"
 
 
 # ---------------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------------
-
 def main() -> None:
-    parser = argparse.ArgumentParser(
-        description="Discover subdomains using DNS brute-force enumeration",
-    )
-    parser.add_argument("--domain", required=True, help="Target domain")
-    parser.add_argument("--wordlist", help="Custom wordlist file (one prefix per line)")
-    parser.add_argument("--threads", type=int, default=30,
-                        help="Number of threads (default: 30)")
-    parser.add_argument("--timeout", type=float, default=3.0,
-                        help="DNS timeout in seconds (default: 3.0)")
-    parser.add_argument("--output-csv", help="Export to CSV")
-    parser.add_argument("--output-txt", help="Export to TXT (one subdomain per line)")
-    parser.add_argument("--output-json", help="Write JSON report to file")
+    ap = argparse.ArgumentParser(description="Subdomain discovery with CT logs and takeover detection")
+    ap.add_argument("--domain", required=True)
+    ap.add_argument("--wordlist", help="Custom wordlist (one label per line)")
+    ap.add_argument("--no-brute", action="store_true", help="Skip wordlist brute force")
+    ap.add_argument("--ct", action="store_true", help="Add names from Certificate Transparency (crt.sh)")
+    ap.add_argument("--takeover", action="store_true", help="Fetch HTTP fingerprints for CNAME'd hosts")
+    ap.add_argument("--resolver", action="append", help="DNS resolver IP (repeatable; default 1.1.1.1, 8.8.8.8)")
+    ap.add_argument("--threads", type=int, default=30)
+    ap.add_argument("--timeout", type=float, default=2.5)
+    ap.add_argument("--delay", type=float, default=0.0, help="Per-query delay per thread (rate limiting)")
+    ap.add_argument("--output-csv")
+    ap.add_argument("--output-txt")
+    ap.add_argument("--output-json")
+    a = ap.parse_args()
 
-    args = parser.parse_args()
+    domain = a.domain.lower().strip().rstrip(".")
+    dns = DNSClient(a.resolver or ["1.1.1.1", "8.8.8.8"], a.timeout)
+    t0 = time.time()
+    print(f"=== Subdomain Scanner v2: {domain} ===")
+    rc, apex = resolve(dns, domain)
+    if rc == "TIMEOUT":
+        print("  [!] Resolvers unreachable (UDP/53 blocked?). Try --resolver with an internal DNS server.")
+        sys.exit(2)
+    wc_ips, wc_cnames = detect_wildcard(dns, domain)
+    print(f"  Wildcard DNS: {'YES ' + str(sorted(wc_ips)[:4]) if wc_ips else 'no'}")
 
-    # Load wordlist
-    if args.wordlist:
-        with open(args.wordlist, "r") as f:
-            wordlist = [line.strip() for line in f if line.strip() and not line.startswith('#')]
-    else:
-        wordlist = BUILTIN_WORDLIST
+    candidates: Dict[str, str] = {}
+    if not a.no_brute:
+        words = BUILTIN_WORDLIST
+        if a.wordlist:
+            with open(a.wordlist, encoding="utf-8", errors="ignore") as fh:
+                words = [w.strip().lower() for w in fh if w.strip() and not w.startswith("#")]
+        for w in dict.fromkeys(words):
+            candidates[f"{w}.{domain}"] = "brute"
+    if a.ct:
+        ct = ct_subdomains(domain)
+        print(f"  Certificate Transparency: {len(ct)} names")
+        for n in ct:
+            candidates[n] = "ct" if n not in candidates else "brute+ct"
 
-    result = run_scan(args.domain, wordlist, args.threads, args.timeout)
-    print_report(result)
+    found: List[Sub] = []
+    lock = threading.Lock()
 
-    if args.output_csv:
-        with open(args.output_csv, "w", newline="", encoding="utf-8") as f:
-            writer = csv.writer(f)
-            writer.writerow(["Subdomain", "IP", "CNAME", "Response_ms"])
-            for sub in result.subdomains:
-                writer.writerow([
-                    sub.subdomain,
-                    ";".join(sub.ip_addresses),
-                    sub.cname or "",
-                    sub.response_time_ms,
-                ])
-        print(f"  CSV exported to {args.output_csv}")
+    def work(item: Tuple[str, str]) -> None:
+        name, src = item
+        if a.delay:
+            time.sleep(a.delay)
+        rc_, sub = resolve(dns, name)
+        if rc_ != "NOERROR" or not (sub.ips or sub.cname_chain):
+            return
+        # Wildcard filter: same IPs and no distinct CNAME target -> synthetic answer
+        if wc_ips and set(sub.ips) <= wc_ips and (not sub.cname_chain or sub.cname_chain[-1] in wc_cnames):
+            return
+        sub.source = src
+        check_takeover(dns, sub, a.takeover)
+        with lock:
+            found.append(sub)
 
-    if args.output_txt:
-        with open(args.output_txt, "w", encoding="utf-8") as f:
-            for sub in result.subdomains:
-                f.write(sub.subdomain + "\n")
-        print(f"  TXT exported to {args.output_txt}")
+    with ThreadPoolExecutor(max_workers=a.threads) as ex:
+        list(ex.map(work, candidates.items()))
 
-    if args.output_json:
-        with open(args.output_json, "w", encoding="utf-8") as f:
-            json.dump(asdict(result), f, indent=2, default=str)
-        print(f"  JSON report written to {args.output_json}")
+    found.sort(key=lambda s: s.name)
+    print(f"  Checked {len(candidates)} names in {time.time() - t0:.1f}s; {len(found)} resolved\n")
+    for s in found:
+        cn = f" -> {' -> '.join(s.cname_chain)}" if s.cname_chain else ""
+        print(f"  {s.name:<40} {', '.join(s.ips[:3]):<34}{cn}  [{s.source}]")
+    risky = [s for s in found if s.takeover]
+    if risky:
+        print("\n=== Subdomain takeover candidates ===")
+        for s in risky:
+            print(f"  [{s.takeover_severity}] {s.name}: {s.takeover}")
+        print("  Fix: delete the DNS record, or re-claim the resource on the provider. Verify before reporting.")
+
+    if a.output_txt:
+        with open(a.output_txt, "w", encoding="utf-8") as fh:
+            fh.write("\n".join(s.name for s in found) + "\n")
+    if a.output_csv:
+        with open(a.output_csv, "w", newline="", encoding="utf-8") as fh:
+            w = csv.writer(fh)
+            w.writerow(["subdomain", "ips", "cname_chain", "source", "takeover"])
+            for s in found:
+                w.writerow([s.name, " ".join(s.ips), " -> ".join(s.cname_chain), s.source, s.takeover or ""])
+    if a.output_json:
+        with open(a.output_json, "w", encoding="utf-8") as fh:
+            json.dump({"domain": domain, "wildcard_ips": sorted(wc_ips), "subdomains": [asdict(s) for s in found]},
+                      fh, indent=2)
+    sys.exit(1 if risky else 0)
 
 
 if __name__ == "__main__":

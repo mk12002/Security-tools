@@ -87,6 +87,8 @@ class AuthEvent:
     result: str        # "success" or "failure"
     raw: str
     ip_type: str = ""  # "private" or "public"  -- enriched after parsing
+    source: str = "text"   # sshd / windows / cloudtrail / text
+    method: str = ""       # password / publickey / keyboard-interactive / ...
 
 
 # -----------------------------
@@ -96,11 +98,26 @@ class AuthEvent:
 # - OpenSSH syslog lines (Failed/Accepted password)
 # - Key=Value logs (user=, ip=, result=)
 # - Generic logs (status=OK/FAIL)
+# Why the timestamp alternation: rsyslog/journald on modern distros
+# (Debian 12+, RHEL 9 with RSYSLOG_FileFormat) emit RFC 3339 timestamps
+# ("2026-03-01T10:00:00.123456+00:00") instead of the classic "Mar  1 10:00:00".
+_TS = (r"(?P<ts>\w{3}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2}"
+       r"|\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?)")
+# Why all methods: attackers increasingly spray keyboard-interactive (PAM/MFA
+# prompts) and publickey (stolen keys); "password" alone misses them.
+_METHOD = r"(?P<method>password|publickey|keyboard-interactive/pam|keyboard-interactive|none)"
 SSH_FAILED_RE = re.compile(
-    r"^(?P<ts>\w{3}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2})\s+.*sshd\[\d+\]:\s+Failed password for\s+(?:invalid user\s+)?(?P<user>\S+)\s+from\s+(?P<ip>\S+)"
+    _TS + r"\s+.*sshd(?:-session)?\[\d+\]:\s+Failed " + _METHOD
+    + r" for\s+(?:invalid user\s+)?(?P<user>\S*)\s+from\s+(?P<ip>\S+)"
 )
 SSH_ACCEPTED_RE = re.compile(
-    r"^(?P<ts>\w{3}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2})\s+.*sshd\[\d+\]:\s+Accepted password for\s+(?P<user>\S+)\s+from\s+(?P<ip>\S+)"
+    _TS + r"\s+.*sshd(?:-session)?\[\d+\]:\s+Accepted " + _METHOD
+    + r" for\s+(?P<user>\S+)\s+from\s+(?P<ip>\S+)"
+)
+# "Invalid user admin from 1.2.3.4 port 5555" - logged before any password
+# attempt; strong username-enumeration / spraying signal.
+SSH_INVALID_RE = re.compile(
+    _TS + r"\s+.*sshd(?:-session)?\[\d+\]:\s+Invalid user\s+(?P<user>\S*)\s+from\s+(?P<ip>\S+)"
 )
 
 KEYVAL_RE = re.compile(
@@ -118,16 +135,81 @@ def _parse_timestamp(value: str) -> Optional[dt.datetime]:
     Why this exists: logs often vary by source (syslog vs ISO8601). We normalize
     to UTC-naive datetime for consistent comparisons.
     """
-    # Syslog: "Apr 28 01:12:01" (assume current year)
-    for fmt in ("%b %d %H:%M:%S", "%Y-%m-%dT%H:%M:%SZ", "%Y-%m-%d %H:%M:%S"):
+    value = value.strip()
+    # ISO-8601 / RFC 3339 (with optional fraction + offset). Converted to UTC.
+    iso = value.replace("Z", "+00:00")
+    if re.match(r"^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}", iso):
         try:
-            parsed = dt.datetime.strptime(value, fmt)
-            if fmt == "%b %d %H:%M:%S":
-                parsed = parsed.replace(year=dt.datetime.utcnow().year)
+            parsed = dt.datetime.fromisoformat(iso)
+            if parsed.tzinfo is not None:
+                parsed = parsed.astimezone(dt.timezone.utc).replace(tzinfo=None)
             return parsed
         except ValueError:
-            continue
-    return None
+            pass
+    # Syslog: "Apr 28 01:12:01" has no year. Assume the current year, but if
+    # that lands in the future (log from late December read in January),
+    # roll back a year.
+    try:
+        parsed = dt.datetime.strptime(" ".join(value.split()), "%b %d %H:%M:%S")
+    except ValueError:
+        return None
+    now = dt.datetime.now(dt.timezone.utc).replace(tzinfo=None)
+    parsed = parsed.replace(year=now.year)
+    if parsed > now + dt.timedelta(days=1):
+        parsed = parsed.replace(year=now.year - 1)
+    return parsed
+
+
+def _parse_json_event(line: str) -> Optional["AuthEvent"]:
+    """Parse one JSON auth record: Windows Security 4624/4625 (as exported by
+    Get-WinEvent | ConvertTo-Json, Winlogbeat or Sysmon pipelines) or AWS
+    CloudTrail ConsoleLogin.
+
+    Why: in 2026 most credential attacks hit cloud consoles and Windows/AD,
+    not just sshd. Supporting the two most common JSON shapes lets the same
+    detectors run over all of them.
+    """
+    try:
+        obj = json.loads(line)
+    except ValueError:
+        return None
+    if not isinstance(obj, dict):
+        return None
+    # CloudTrail: either one record per line or {"Records": [...]}; we handle
+    # the per-line form (what `jq -c '.Records[]'` produces).
+    if obj.get("eventName") == "ConsoleLogin":
+        ts = _parse_timestamp(str(obj.get("eventTime", "")))
+        ip = str(obj.get("sourceIPAddress", ""))
+        ident = obj.get("userIdentity") or {}
+        user = (ident.get("userName") or ident.get("arn") or ident.get("type") or "?")
+        resp = (obj.get("responseElements") or {}).get("ConsoleLogin", "")
+        res = "success" if resp == "Success" else "failure"
+        if ts and _is_valid_ip(ip):
+            mfa = (obj.get("additionalEventData") or {}).get("MFAUsed", "")
+            return AuthEvent(ts, str(user), ip, res, line[:300],
+                             source="cloudtrail", method=f"console(mfa={mfa or '?'})")
+        return None
+    # Windows Security log. Field names differ between exporters, so accept
+    # the common spellings.
+    eid = obj.get("EventID", obj.get("Id", obj.get("event_id",
+                  (obj.get("winlog") or {}).get("event_id"))))
+    try:
+        eid = int(eid)
+    except (TypeError, ValueError):
+        return None
+    if eid not in (4624, 4625):
+        return None
+    data = obj.get("EventData") or (obj.get("winlog") or {}).get("event_data") or obj
+    user = data.get("TargetUserName") or data.get("user") or "?"
+    ip = data.get("IpAddress") or data.get("source_ip") or ""
+    logon_type = str(data.get("LogonType", ""))
+    ts_raw = (obj.get("TimeCreated") or obj.get("@timestamp")
+              or obj.get("timestamp") or "")
+    ts = _parse_timestamp(str(ts_raw))
+    if not ts or not _is_valid_ip(str(ip)):
+        return None  # local/console logons have IpAddress "-"
+    return AuthEvent(ts, str(user), str(ip), "success" if eid == 4624 else "failure",
+                     line[:300], source="windows", method=f"logon_type={logon_type}")
 
 
 def _normalize_result(value: str) -> Optional[str]:
@@ -177,22 +259,29 @@ def parse_logs(lines: Iterable[str]) -> Tuple[List[AuthEvent], int]:
             continue
         total_lines += 1
 
-        m = SSH_FAILED_RE.match(line)
-        if m:
-            ts = _parse_timestamp(m.group("ts"))
-            if ts and _is_valid_ip(m.group("ip")):
-                ev = AuthEvent(ts, m.group("user"), m.group("ip"), "failure", line)
+        if line.startswith("{"):
+            ev = _parse_json_event(line)
+            if ev:
                 ev.ip_type = _classify_ip(ev.ip)
                 events.append(ev)
             continue
 
-        m = SSH_ACCEPTED_RE.match(line)
-        if m:
+        matched = False
+        for regex, result in ((SSH_FAILED_RE, "failure"), (SSH_ACCEPTED_RE, "success"),
+                              (SSH_INVALID_RE, "failure")):
+            m = regex.match(line)
+            if not m:
+                continue
+            matched = True
             ts = _parse_timestamp(m.group("ts"))
             if ts and _is_valid_ip(m.group("ip")):
-                ev = AuthEvent(ts, m.group("user"), m.group("ip"), "success", line)
+                method = m.groupdict().get("method") or "invalid_user"
+                ev = AuthEvent(ts, m.group("user") or "<empty>", m.group("ip"), result,
+                               line, source="sshd", method=method)
                 ev.ip_type = _classify_ip(ev.ip)
                 events.append(ev)
+            break
+        if matched:
             continue
 
         m = KEYVAL_RE.match(line)
@@ -585,11 +674,20 @@ def generate_block_recommendations(events: List[AuthEvent],
             "fail_ratio": f"{fail_ratio:.0%}",
             "confidence": confidence,
             "action": action,
-            "iptables_rule": f"iptables -A INPUT -s {ip} -j DROP",
+            # Why ip6tables/nft: iptables silently ignores IPv6 sources, and
+            # most current distros default to nftables.
+            "iptables_rule": (f"ip6tables -I INPUT -s {ip} -j DROP" if ":" in ip
+                              else f"iptables -I INPUT -s {ip} -j DROP"),
+            "nft_rule": (f"nft add rule inet filter input ip6 saddr {ip} drop" if ":" in ip
+                         else f"nft add rule inet filter input ip saddr {ip} drop"),
             "ufw_rule": f"ufw deny from {ip}",
         })
 
-    return sorted(recommendations, key=lambda r: r["confidence"], reverse=False)
+    # Why explicit ranks: sorting the label strings alphabetically puts
+    # HIGH, LOW, MEDIUM - burying medium-confidence blocks below noise.
+    rank = {"HIGH": 0, "MEDIUM": 1, "LOW": 2}
+    return sorted(recommendations,
+                  key=lambda r: (rank.get(r["confidence"], 9), -int(r["failures"])))
 
 
 def ml_anomaly_detector(events: List[AuthEvent]) -> List[Finding]:
@@ -723,12 +821,32 @@ def _print_summary(summary: Dict[str, str]) -> None:
     print("")
 
 
+# Why MITRE ATT&CK IDs: SIEM/SOAR pipelines and detection-coverage reports
+# key on technique IDs, so tagging findings makes them directly routable.
+MITRE_BY_KEY_PREFIX = {
+    "brute_ip": "T1110.001",        # Brute Force: Password Guessing
+    "brute_user": "T1110.001",
+    "ssh_root_brute": "T1110.001",
+    "spray": "T1110.003",           # Brute Force: Password Spraying
+    "ssh_enum": "T1589.003",        # Gather Victim Identity Info: Employee Names
+    "stuffing": "T1110.004",        # Brute Force: Credential Stuffing
+    "corr": "T1078",                # Valid Accounts (success after failures)
+    "first_ip": "T1078",
+    "unusual_hour": "T1078",
+}
+
+
+def _mitre_for(key: str) -> str:
+    return MITRE_BY_KEY_PREFIX.get(key.split(":", 1)[0], "")
+
+
 def _findings_to_json(findings: List[Finding]) -> List[Dict[str, str]]:
     return [
         {
             "severity": f.severity,
             "message": f.message,
             "key": f.key,
+            "mitre_attack": _mitre_for(f.key),
             **f.context,
         }
         for f in findings
@@ -750,7 +868,7 @@ def _generate_sample_log(path: str) -> None:
     users = ["alice", "bob", "carol", "dave", "erin", "frank"]
     normal_ips = ["192.168.1.10", "192.168.1.11", "10.0.0.5"]
     attacker_ips = ["203.0.113.8", "203.0.113.9", "198.51.100.42", "203.0.113.20"]
-    now = dt.datetime.utcnow().replace(microsecond=0)
+    now = dt.datetime.now(dt.timezone.utc).replace(tzinfo=None, microsecond=0)
 
     lines = []
 
@@ -870,7 +988,8 @@ def main() -> None:
     else:
         # Human-readable output
         for f in findings:
-            print(f"[{f.severity}] {f.message}")
+            tag = _mitre_for(f.key)
+            print(f"[{f.severity}] {f.message}" + (f"  (ATT&CK {tag})" if tag else ""))
 
     # IP block recommendations
     if args.recommend_blocks:
@@ -883,6 +1002,7 @@ def main() -> None:
                       f"({r['ip_type']})  -- {r['failures']} failures, {r['successes']} successes ({r['fail_ratio']})")
                 if r["action"] == "BLOCK":
                     print(f"      iptables: {r['iptables_rule']}")
+                    print(f"      nft     : {r['nft_rule']}")
                     print(f"      ufw     : {r['ufw_rule']}")
 
     if args.output_json:

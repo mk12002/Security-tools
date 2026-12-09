@@ -1,0 +1,12 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+*.egg-info/
+# Tool outputs that may contain sensitive data
+*.enc
+*.db
+*.vault
+report*.json
+*.sarif

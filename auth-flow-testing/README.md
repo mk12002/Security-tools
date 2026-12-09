@@ -1,50 +1,49 @@
 # Auth Flow Tester
 
-## Problem Statement
-Authentication flows are complex multi-step processes where subtle flaws (session fixation, missing invalidation, token reuse) enable account takeover. These bugs are rarely caught by scanners.
+> `auth-flow-testing/auth_flow_tester.py` - Updated in v2
 
-## Threat Model
-- **Attacker**: Account takeover via session manipulation or token replay
-- **Techniques**: Session fixation (pre-set session ID), token replay, post-logout access
-- **Goal**: Hijack another user's authenticated session
+## Problem
+Session-management bugs (fixation, logout that doesn't revoke, enumeration) survive code review because they only show up when you drive the real login -> use -> logout flow.
 
-## What the Tool Does
-Simulates a complete auth lifecycle and checks for vulnerabilities:
-1. Pre-login GET — captures initial session cookies
-2. Login POST — tracks session changes and tokens
-3. Bad-password test — verifies credentials are actually validated
-4. Second login — checks for token rotation
-5. Logout (optional) — tests session invalidation
-6. Post-logout access (optional) — verifies protected resources are denied
+## Threat model
+Attacker plants a session ID before login, reuses a stolen cookie after the victim logs out, or enumerates valid usernames for spraying.
 
-Detects: session fixation, token reuse, missing invalidation, weak session entropy, cookie security issues.
+## What it does
+- Session fixation
+- Server-side logout verified by **replaying** old cookies/bearer tokens from a fresh client
+- Username enumeration by status, body similarity and optional timing samples
+- Session cookie flags incl. `__Host-` prefix; session-ID entropy; token reuse across logins
+- Wrong password accepted; cacheable auth responses; session ID in redirect URL
+- Form or JSON logins, CSRF token extraction, extra headers
 
-## Detection Logic
-- Session fixation: compare session cookie before/after login — if unchanged, it's vulnerable
-- Token reuse: compare JWT/tokens across two valid logins — if identical, rotation is missing
-- Missing invalidation: access protected URL after logout — if 200, session persists
-- Entropy: estimate bits of randomness in session value — OWASP requires ≥64 bits
-- Cookie security: check Secure/HttpOnly/SameSite on session cookies
-
-## Example Usage
+## Usage
 ```bash
-python auth_flow_tester.py --login-url https://target/login --username alice --password Secret123!
-python auth_flow_tester.py --login-url https://target/login --username alice --password Secret123! \
-    --logout-url https://target/logout --protected-url https://target/dashboard
+python auth_flow_tester.py --login-url https://app/login --username alice \
+    --logout-url https://app/logout --protected-url https://app/account
+python auth_flow_tester.py --login-url https://api/v1/login --json-body --username alice \
+    --protected-url https://api/v1/me --timing-samples 10 --output-json auth.json
+# password: AUTH_TEST_PASSWORD env var or prompt (--password works but is visible in ps)
 ```
 
-## Risks & False Positives
-- Session cookies may legitimately persist across logins (stateless architectures)
-- Token reuse may be acceptable for short-lived tokens with server-side revocation
-- Entropy estimation overestimates for structured session IDs
+## How detection works
+- Compares the session cookie before/after login, then logs out and replays the old credentials against `--protected-url` from a clean client.
+
+## Output and exit codes
+Human-readable report on stdout; `--output-json` where listed in `--help`. Exit codes: Findings in the report and JSON.
+
+## What changed in v2
+- v1 passed `context=` to `opener.open()`, which raised TypeError; a broad `except` hid it, so every request returned status 0 and nothing was tested. Fixed.
+- Logout is now checked by replay, not by inspecting the local cookie jar.
+- Password no longer required on the command line.
 
 ## Limitations
-- CSRF token extraction is heuristic
-- Cannot detect server-side session store flaws
-- Redirect chains may lose cookies cross-domain
+- SPA/OAuth logins need a browser harness.
+- CSRF extraction covers hidden inputs and meta tags.
+- Timing results are indicative on noisy networks.
 
-## Interview Talking Points
-- "Session fixation is when the attacker sets the session ID before the victim logs in — the fix is regeneration"
-- "Post-logout access testing is critical — many apps clear the cookie but don't invalidate server-side"
-- "I test bad passwords to verify the endpoint actually validates credentials, not just returns 200 for everything"
-- "OWASP recommends ≥128-bit random session IDs to prevent brute-force guessing"
+## References
+- [OWASP ASVS V3 Session Management](https://owasp.org/www-project-application-security-verification-standard/)
+- [OWASP Session Management Cheat Sheet](https://cheatsheetseries.owasp.org/cheatsheets/Session_Management_Cheat_Sheet.html)
+
+---
+Part of the [Security Tools Portfolio](../README.md). Run the test suite with `python -m pytest tests`.

@@ -37,7 +37,7 @@ Sample output:
   Shift  0: Khoor Zruog
   Shift  1: Jgnnq Yqtnf
   ...
-  Shift 23: Hello World  ← likely plaintext (frequency match: 94.2%)
+  Shift 23: Hello World  <- likely plaintext (frequency match: 94.2%)
 
 Limitations:
   - Caesar cipher is trivially broken; this is for education only.
@@ -189,11 +189,15 @@ def analyze_frequency(text: str) -> Dict[str, object]:
             "deviation": round(abs(pct - expected), 2),
         }
 
-    # Find most common letter and infer shift
+    # Infer the shift by chi-squared fit over all 26 shifts.
+    # Why not "most common letter = e": on short texts e is often not the
+    # top letter ("the attack at dawn" peaks on 't' and 'a'), so that
+    # heuristic is frequently wrong. Fitting the whole distribution is the
+    # textbook-correct method and costs only 26 evaluations.
     if observed:
         most_common_letter = observed.most_common(1)[0][0]
-        # In English, 'e' is most common; infer shift from distance
-        inferred_shift = (ord(most_common_letter) - ord('e')) % 26
+        inferred_shift = max(range(26),
+                             key=lambda k: frequency_score(caesar_decrypt(text, k)))
     else:
         most_common_letter = None
         inferred_shift = 0
@@ -237,7 +241,7 @@ def print_report(result: CipherResult) -> None:
             print(f"  Shift {shift:2d}: {text}  (score: {score})")
 
         if best_shift is not None:
-            print(f"\n  ★ Best guess: Shift {best_shift} (frequency score: {best_score})")
+            print(f"\n  * Best guess: Shift {best_shift} (frequency score: {best_score})")
             print(f"    Decoded   : {caesar_decrypt(result.input_text, best_shift)}")
         print()
 
@@ -295,12 +299,22 @@ def main() -> None:
     parser.add_argument("--mode", required=True,
                         choices=["encrypt", "decrypt", "bruteforce", "frequency"],
                         help="Operation mode")
-    parser.add_argument("--text", required=True, help="Input text")
+    src = parser.add_mutually_exclusive_group(required=True)
+    src.add_argument("--text", help="Input text")
+    src.add_argument("--file", help="Read input from a file ('-' for stdin)")
     parser.add_argument("--shift", type=int, default=3,
                         help="Shift value (0-25, default: 3)")
     parser.add_argument("--output-json", help="Write JSON report to file")
 
     args = parser.parse_args()
+    if args.file:
+        import sys
+        if args.file == "-":
+            args.text = sys.stdin.read()
+        else:
+            with open(args.file, encoding="utf-8", errors="replace") as fh:
+                args.text = fh.read()
+    args.shift %= 26
 
     if args.mode == "encrypt":
         output = caesar_encrypt(args.text, args.shift)

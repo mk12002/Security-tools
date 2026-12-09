@@ -68,6 +68,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import secrets
 import os
 import random
 import ssl
@@ -117,13 +118,15 @@ CAPTCHA_KEYWORDS = [
     "g-recaptcha", "cf-turnstile",
 ]
 
-# Success indicators: if any of these appear after an attempt, the password
-# may have worked. We flag this clearly so the tester knows.
-SUCCESS_KEYWORDS = [
-    "welcome", "dashboard", "logged in",
-    "login successful", "authentication successful",
-    "redirect", "set-cookie",
-]
+# Success is judged against a KNOWN-FAILED baseline (a random wrong password),
+# not keywords: v1 treated any page containing "welcome" or "redirect" as a
+# successful login. These phrases only strengthen an already-different response.
+SUCCESS_KEYWORDS = ["logged in", "login successful", "authentication successful", "sign out", "logout"]
+
+# Headers some stacks trust for the client IP; if the limiter keys on them,
+# an attacker rotates the value and the limit never triggers.
+BYPASS_HEADERS = ["X-Forwarded-For", "X-Real-IP", "X-Client-IP", "True-Client-IP", "CF-Connecting-IP",
+                  "X-Originating-IP", "X-Remote-IP", "X-Remote-Addr", "Forwarded", "Fastly-Client-IP"]
 
 # Failure indicators (helps distinguish "normal failed login" from "blocked")
 FAILURE_KEYWORDS = [
@@ -144,6 +147,7 @@ def _detect_behavior(
     baseline_ms: int,
     baseline_size: int,
     body_size: int,
+    baseline_status: int = 0,
 ) -> Tuple[str, str, bool]:
     """Analyze response to classify behavior.
 
@@ -182,6 +186,13 @@ def _detect_behavior(
     if baseline_ms > 0 and elapsed_ms > (baseline_ms * 2 + 500):
         return f"progressive delay (tarpit: {elapsed_ms}ms vs baseline {baseline_ms}ms)", retry_after, False
 
+    # 7. Success detection: must DIFFER from the failed-login baseline
+    if baseline_status and status in (200, 301, 302, 303) and status != baseline_status:
+        return "LOGIN SUCCESS? (status differs from failed baseline)", retry_after, True
+    if status in (200, 302, 303) and any(kw in body_lower for kw in SUCCESS_KEYWORDS) and \
+            not any(kw in body_lower for kw in FAILURE_KEYWORDS) and abs(body_size - baseline_size) > 50:
+        return "LOGIN SUCCESS? (success wording, body differs)", retry_after, True
+
     # 6. Response size anomaly (new page injected  -- possible soft block)
     # Why: some apps serve a completely different page when they block you.
     if baseline_size > 0 and abs(body_size - baseline_size) > baseline_size * 0.5 and body_size < baseline_size:
@@ -189,11 +200,17 @@ def _detect_behavior(
         if not any(kw in body_lower for kw in FAILURE_KEYWORDS):
             return "response size anomaly (possible soft block)", retry_after, False
 
-    # 7. Success detection
-    if status in (200, 302, 303) and any(kw in body_lower for kw in SUCCESS_KEYWORDS):
-        return "LOGIN SUCCESS", retry_after, True
-
     return "normal", retry_after, False
+
+
+def parse_ratelimit_headers(headers: Dict[str, str]) -> Dict[str, str]:
+    """Collect IETF RateLimit (draft-ietf-httpapi-ratelimit-headers) and legacy X-RateLimit-* headers."""
+    out = {}
+    for k, v in headers.items():
+        kl = k.lower()
+        if kl.startswith(("ratelimit", "x-ratelimit", "x-rate-limit")) or kl == "retry-after":
+            out[kl] = v
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -211,6 +228,7 @@ def _send_login(
     content_type: str,
     user_agent: str,
     timeout: int,
+    extra_headers: Optional[Dict[str, str]] = None,
 ) -> Tuple[int, Dict[str, str], str, int]:
     """Send a login request and return (status, headers, body, elapsed_ms).
 
@@ -229,9 +247,15 @@ def _send_login(
     req = urllib.request.Request(url, data=data, method="POST")
     req.add_header("Content-Type", ct_header)
     req.add_header("User-Agent", user_agent)
+    for hk, hv in (extra_headers or {}).items():
+        req.add_header(hk, hv)
 
+    # Why no redirect following: a 302 after POST is often THE success signal.
+    class _NoFollow(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, *a, **k):  # noqa: D401
+            return None
     handler = urllib.request.HTTPSHandler(context=_SSL_CTX)
-    opener = urllib.request.build_opener(handler)
+    opener = urllib.request.build_opener(handler, _NoFollow())
 
     start = time.monotonic()
     try:
@@ -253,6 +277,29 @@ def _send_login(
 # ---------------------------------------------------------------------------
 # Main simulation
 # ---------------------------------------------------------------------------
+RATE_HEADERS: Dict[str, str] = {}
+
+
+def test_bypass(url: str, username: str, user_field: str, pass_field: str, content_type: str,
+                user_agent: str, timeout: int, blocked_status: int) -> List[Tuple[str, int]]:
+    """Once blocked, retry with spoofed client-IP headers and username variants.
+    A non-blocked answer means the limiter can be sidestepped (HIGH)."""
+    out = []
+    rnd_ip = lambda: ".".join(str(secrets.randbelow(254) + 1) for _ in range(4))  # noqa: E731
+    for h in BYPASS_HEADERS:
+        val = f"for={rnd_ip()}" if h == "Forwarded" else rnd_ip()
+        st, _, body, _ = _send_login(url, username, "rl-" + secrets.token_hex(6), user_field, pass_field,
+                                     content_type, user_agent, timeout, {h: val})
+        out.append((f"{h}: {val}", st))
+    for variant in (username.upper(), username + " ", " " + username, username.capitalize()):
+        if variant == username:
+            continue
+        st, _, _, _ = _send_login(url, variant, "rl-" + secrets.token_hex(6), user_field, pass_field,
+                                  content_type, user_agent, timeout)
+        out.append((f"username variant {variant!r}", st))
+    return [(lbl, st) for lbl, st in out if st != blocked_status and st not in (0, 429, 503)]
+
+
 def simulate(
     url: str,
     username: str,
@@ -274,39 +321,30 @@ def simulate(
     results: List[AttemptResult] = []
     cap = min(len(passwords), max_attempts)
 
-    # First attempt establishes baseline
-    status, headers, body, elapsed = _send_login(
-        url, username, passwords[0], user_field, pass_field,
-        content_type, user_agent, timeout,
+    # Baseline: a random password that certainly fails
+    junk = "rl-baseline-" + secrets.token_hex(8)
+    b_status, b_headers, b_body, b_elapsed = _send_login(
+        url, username, junk, user_field, pass_field, content_type, user_agent, timeout,
     )
-    baseline_ms = elapsed
-    baseline_size = len(body)
+    baseline_ms, baseline_size, baseline_status = b_elapsed, len(b_body), b_status
+    RATE_HEADERS.update(parse_ratelimit_headers(b_headers))
 
-    behavior, retry_after, success = _detect_behavior(
-        status, headers, body, elapsed, baseline_ms, baseline_size, len(body),
-    )
-    results.append(AttemptResult(
-        1, passwords[0], status, elapsed, len(body), behavior, retry_after, success,
-    ))
-
-    if stop_on_trigger and behavior not in ("normal", "LOGIN SUCCESS"):
-        return results
-
-    for i in range(1, cap):
+    for i in range(0, cap):
         time.sleep(delay)
         status, headers, body, elapsed = _send_login(
             url, username, passwords[i], user_field, pass_field,
             content_type, user_agent, timeout,
         )
         behavior, retry_after, success = _detect_behavior(
-            status, headers, body, elapsed, baseline_ms, baseline_size, len(body),
+            status, headers, body, elapsed, baseline_ms, baseline_size, len(body), baseline_status,
         )
+        RATE_HEADERS.update(parse_ratelimit_headers(headers))
         results.append(AttemptResult(
             i + 1, passwords[i], status, elapsed, len(body),
             behavior, retry_after, success,
         ))
 
-        if stop_on_trigger and behavior not in ("normal", "LOGIN SUCCESS"):
+        if stop_on_trigger and behavior != "normal" and not success:
             break
         if success:
             break  # always stop on successful login
@@ -336,7 +374,7 @@ def print_results(results: List[AttemptResult]) -> None:
 def print_summary(results: List[AttemptResult]) -> None:
     """Print analysis summary."""
     triggers = [r for r in results if r.behavior not in ("normal",)]
-    rate_limits = [r for r in results if r.behavior not in ("normal", "LOGIN SUCCESS")]
+    rate_limits = [r for r in results if r.behavior != "normal" and not r.success]
     successes = [r for r in results if r.success]
 
     print()
@@ -389,7 +427,10 @@ def main() -> None:
     )
     parser.add_argument("--url", help="Login endpoint URL")
     parser.add_argument("--username", help="Username to test")
-    parser.add_argument("--password-list", help="File with passwords (one per line)")
+    parser.add_argument("--password-list", help="File with passwords (one per line). Default: synthetic wrong passwords")
+    parser.add_argument("--attempts", type=int, default=20, help="Synthetic attempts when no list is given (default 20)")
+    parser.add_argument("--test-bypass", action="store_true",
+                        help="If a limit triggers, test X-Forwarded-For-style and username-variant bypasses")
     parser.add_argument("--delay", type=float, default=1.0, help="Delay between attempts in seconds (default: 1.0)")
     parser.add_argument("--timeout", type=int, default=10, help="Request timeout in seconds")
     parser.add_argument("--user-field", default="username", help="Login form username field name (default: username)")
@@ -411,11 +452,15 @@ def main() -> None:
         return
 
     # Validate required args for simulation mode
-    if not args.url or not args.username or not args.password_list:
-        parser.error("--url, --username, and --password-list are required for simulation")
+    if not args.url or not args.username:
+        parser.error("--url and --username are required for simulation")
 
-    with open(args.password_list, "r", encoding="utf-8") as f:
-        passwords = [line.strip() for line in f if line.strip()]
+    if args.password_list:
+        with open(args.password_list, "r", encoding="utf-8") as f:
+            passwords = [line.strip() for line in f if line.strip()]
+    else:
+        # Why synthetic: measuring the limiter does not require guessing real passwords
+        passwords = ["rl-" + secrets.token_hex(6) for _ in range(args.attempts)]
 
     if not passwords:
         print("[ERROR] Password list is empty.")
@@ -439,6 +484,24 @@ def main() -> None:
 
     print_results(results)
     print_summary(results)
+    if RATE_HEADERS:
+        print("\n  Rate-limit headers advertised: " + ", ".join(f"{k}={v}" for k, v in RATE_HEADERS.items()))
+    triggered = [r for r in results if r.behavior != "normal" and not r.success]
+    bypasses: List[Tuple[str, int]] = []
+    if not triggered and len(results) >= 10:
+        print(f"\n  [HIGH] No throttling, lockout or CAPTCHA after {len(results)} failed attempts "
+              "(OWASP ASVS V2.2.1 / CWE-307)")
+    elif triggered and args.test_bypass:
+        bypasses = test_bypass(args.url, args.username, args.user_field, args.pass_field, args.content_type,
+                               args.user_agent, args.timeout, triggered[-1].status)
+        if bypasses:
+            print("\n  [HIGH] Rate limit BYPASSED with:")
+            for lbl, st in bypasses:
+                print(f"     - {lbl} -> HTTP {st}")
+            print("     Fix: key limits on the real peer IP (only trust X-Forwarded-For from your own proxies)")
+            print("     and on the normalised account identifier.")
+        else:
+            print("\n  Bypass headers / username variants did not evade the limit.")
 
     # JSON output
     if args.output_json:
@@ -447,6 +510,8 @@ def main() -> None:
             "username": args.username,
             "total_attempts": len(results),
             "results": [asdict(r) for r in results],
+            "ratelimit_headers": RATE_HEADERS,
+            "bypasses": bypasses,
         }
         with open(args.output_json, "w", encoding="utf-8") as f:
             json.dump(report, f, indent=2)

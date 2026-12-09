@@ -1,46 +1,43 @@
 # Password Strength + Hash Analyzer
 
-## Problem Statement
-Weak passwords and fast hashing algorithms are the root cause of most credential breaches. Understanding entropy, crack time, and hash cost is fundamental to secure system design.
+> `password-security/password_analyzer.py` - Updated in v2
 
-## Threat Model
-- **Attacker**: Offline attacker with leaked password hashes and GPU hardware
-- **Techniques**: Dictionary attacks, rule-based cracking, brute-force with hashcat/john
-- **Goal**: Recover plaintext passwords from hashed values
+## Problem
+Composition rules produce `P@ssw0rd2024!`, which looks strong and cracks instantly. Strength must account for patterns.
 
-## What the Tool Does
-Analyzes a password's strength and demonstrates hashing security:
-1. **Entropy estimation** — character class pool × length
-2. **Pattern detection** — common words, keyboard walks, dates, sequences, leetspeak
-3. **Crack time estimation** — at SHA-256 GPU speed (10B/s) and bcrypt speed (100/s)
-4. **Hash demonstration** — MD5, SHA-256, salted SHA-256, and bcrypt side-by-side
-5. **Slowdown factor** — shows how many times slower bcrypt is than SHA-256
-6. **Salt demonstration** — proves identical passwords hash differently with unique salts
+## Threat model
+Dictionary + rules attacks against leaked hashes; breached-password reuse.
 
-## Detection Logic
-- Entropy = len(password) × log2(character_pool_size)
-- Patterns reduce effective entropy via heuristic penalties
-- Crack time = 2^entropy / (2 × guesses_per_second)
-- Multiple pattern detectors: seasonal words, keyboard walks, sequential chars, dates
+## What it does
+- **Pattern-aware effective entropy** (simplified zxcvbn): dictionary words incl. leetspeak, years, keyboard/alphabet runs, repeats
+- NIST SP 800-63B-4 advice (15+ chars single-factor, no composition rules)
+- `--hibp` breach count via k-anonymity (only 5 SHA-1 hex chars sent, padded responses)
+- Crack speeds from RTX 4090 hashcat benchmarks: MD5 ~164 GH/s, SHA-256 ~22 GH/s, bcrypt cost 12 ~1.4 kH/s
+- Hash demo incl. stdlib **scrypt (OWASP params)** and **PBKDF2-SHA256 600k**, optional bcrypt
+- Password from prompt (`getpass`), `--stdin` or `--password`
 
-## Example Usage
+## Usage
 ```bash
-python password_analyzer.py --password "Summer2024!"
-python password_analyzer.py --password "correct horse battery staple" --output-json report.json
+python password_analyzer.py                       # prompts, no shell history
+echo "Summer2024!" | python password_analyzer.py --stdin --hibp
+python password_analyzer.py --password "correct horse battery staple" --no-hash-demo
 ```
 
-## Risks & False Positives
-- Entropy overestimates patterned passwords (theoretical vs effective entropy)
-- Crack time assumes specific hardware; cloud attackers may have more
-- Pattern detection is heuristic and may miss custom patterns
+## How detection works
+- Recognised chunks are charged what an attacker pays to guess them; leftover characters pay the full pool cost.
+
+## Output and exit codes
+Human-readable report on stdout; `--output-json` where listed in `--help`. Exit codes: `2` on invalid input.
+
+## What changed in v2
+- v1 scored by pool size only, used outdated GPU speeds and recommended composition rules.
 
 ## Limitations
-- No dictionary file bundled; uses heuristic pattern matching
-- Cannot evaluate server-side controls (lockout, MFA)
-- Does not test actual hash cracking
+- Cannot know personal info (names, pets); unknown dictionary words are treated as random.
 
-## Interview Talking Points
-- "Fast hashes are dangerous because 10B guesses/sec on GPU means 8-char passwords fall in hours"
-- "bcrypt's cost parameter doubles attacker time for each increment — cost=12 means ~100 hashes/sec"
-- "Rainbow tables are defeated by unique per-user salts — bcrypt includes salt automatically"
-- "I recommend Argon2id > bcrypt > scrypt for new systems; PBKDF2 is acceptable with high iterations"
+## References
+- [NIST SP 800-63B-4](https://pages.nist.gov/800-63-4/sp800-63b.html)
+- [zxcvbn](https://www.usenix.org/conference/usenixsecurity16/technical-sessions/presentation/wheeler)
+
+---
+Part of the [Security Tools Portfolio](../README.md). Run the test suite with `python -m pytest tests`.

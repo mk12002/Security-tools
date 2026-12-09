@@ -1,40 +1,42 @@
 """
-Security Headers Hardening Checker
+Security Headers Hardening Checker (v2)
 ======================================================
-A comprehensive checker that inspects 10+ HTTP security headers, validates
-their values for weaknesses, assigns severity ratings, computes an overall
-grade, and provides OWASP-mapped remediation with secure defaults.
+Grades a site's HTTP security headers using current (2025-2026) browser
+behaviour, with a real Content-Security-Policy evaluator.
 
-Why this matters (AppSec interview-ready):
-  Security headers are the cheapest defense layer. A single missing header
-  can enable XSS (no CSP), clickjacking (no X-Frame-Options), MIME sniffing
-  attacks (no X-Content-Type-Options), or cross-origin data leaks (no COOP/CORP).
+Why this tool exists (security reasoning):
+  Headers are the cheapest defence layer, but checklists age badly. v1
+  penalised sites for omitting X-XSS-Protection (removed from every modern
+  browser; enabling it can *introduce* XS-leaks), demanded COEP (only needed for
+  cross-origin isolation, and it breaks third-party embeds), required
+  X-Frame-Options even when CSP frame-ancestors already covers clickjacking, and
+  passed any CSP that lacked the literal words 'unsafe-inline'. Real CSP
+  quality depends on fallbacks (script-src -> default-src), nonces/hashes,
+  'strict-dynamic', object-src/base-uri, and allow-listed hosts that serve
+  JSONP/AngularJS gadgets (the bypasses Google's CSP Evaluator looks for).
+
+Features:
+  - CSP evaluator: missing script restriction, unsafe-inline without nonce/hash,
+    unsafe-eval, wildcards and scheme-only sources, known bypassable CDNs,
+    object-src/base-uri gaps, report-only vs enforced, Trusted Types, strict-dynamic
+  - Clickjacking: X-Frame-Options OR CSP frame-ancestors
+  - HSTS: max-age, includeSubDomains, preload eligibility (ignored on plain HTTP)
+  - X-Content-Type-Options, Referrer-Policy, Permissions-Policy, COOP, CORP
+  - Deprecated headers flagged (Expect-CT, Public-Key-Pins, Feature-Policy,
+    X-XSS-Protection enabled); information-leak headers (Server versions, X-Powered-By)
+  - Grade A+..F, JSON output, --fail-on for CI
 
 Usage:
-  python headers_hardening_checker.py --url https://example.com
-  python headers_hardening_checker.py --url https://example.com --output-json report.json
-  python headers_hardening_checker.py --url https://example.com --cookie "sess=abc"
-
-Sample output (abridged):
-  === Security Headers Hardening Checker ===
-  Target: https://example.com
-  Grade : C (55/100)
-
-  [HIGH] Content-Security-Policy  -- MISSING
-    Why: Mitigates XSS by restricting script/style sources
-    Default: default-src 'self'; script-src 'self'; object-src 'none'
-
-  [MED] Strict-Transport-Security  -- WEAK
-    Value: max-age=3600
-    Issue: max-age too short (<1 year); preload missing
-    Default: max-age=31536000; includeSubDomains; preload
-
-  [PASS] X-Content-Type-Options: nosniff OK
+  python headers_checker.py --url https://example.com
+  python headers_checker.py --url https://app.example --cookie "sess=..." --output-json r.json
+  python headers_checker.py --url https://example.com --fail-on MED
 
 Limitations:
-  - Checks a single URL; headers may vary per path or content type.
-  - CSP quality analysis is surface-level; real CSP auditing needs csp-evaluator.
-  - Some headers are deprecated (X-XSS-Protection) but noted for legacy awareness.
+  - One URL, one response: headers can differ by path, status code, content type
+    and login state -- check your app's important pages separately.
+  - CSP via <meta> tags is not parsed; nonce correctness (fresh per response)
+    is not verified.
+  - Not a substitute for testing the CSP in a browser (report-uri/report-to data).
 """
 
 from __future__ import annotations
@@ -43,415 +45,315 @@ import argparse
 import json
 import re
 import ssl
+import sys
 import urllib.error
+import urllib.parse
 import urllib.request
-from dataclasses import dataclass, asdict
-from typing import Dict, List, Optional
+from dataclasses import asdict, dataclass
+from typing import Dict, List, Optional, Tuple
+
+SEV_ORDER = {"HIGH": 0, "MED": 1, "LOW": 2, "INFO": 3, "PASS": 4}
+
+# Hosts known to serve JSONP endpoints or script gadgets (AngularJS etc.) that
+# bypass host allow-list CSPs (Weichselbaum et al., "CSP Is Dead, Long Live CSP!", 2016).
+BYPASSABLE_HOSTS = ["ajax.googleapis.com", "*.googleapis.com", "www.google.com", "*.google.com",
+                    "cdnjs.cloudflare.com", "cdn.jsdelivr.net", "unpkg.com", "*.gstatic.com",
+                    "raw.githubusercontent.com", "*.cloudfront.net", "*.amazonaws.com",
+                    "accounts.google.com", "*.yandex.ru", "code.jquery.com", "*.firebaseapp.com"]
 
 
-# ---------------------------------------------------------------------------
-# Data model
-# ---------------------------------------------------------------------------
 @dataclass
-class HeaderCheck:
-    name: str
-    display_name: str
-    present: bool
-    value: str
-    severity: str           # HIGH / MED / LOW / PASS / INFO
-    status: str             # MISSING / WEAK / PASS / DEPRECATED
-    issue: str
-    why: str
-    owasp_ref: str
-    secure_default: str
-    points: int             # 0-10 contribution to grade
+class Finding:
+    severity: str
+    header: str
+    title: str
+    detail: str
+    fix: str
 
 
 # ---------------------------------------------------------------------------
-# Header definitions  -- 10 security headers
+# Fetch
 # ---------------------------------------------------------------------------
-# Why 10: covers OWASP Secure Headers Project recommendations plus modern
-# cross-origin isolation headers that are increasingly required.
-
-HEADER_SPECS = [
-    {
-        "name": "content-security-policy",
-        "display": "Content-Security-Policy",
-        "why": "Mitigates XSS by restricting which sources can load scripts, styles, images, etc.",
-        "owasp": "OWASP ASVS V14.4.1  -- CSP",
-        "default": "default-src 'self'; script-src 'self'; style-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'",
-        "weight": 15,
-        "weak_check": "_check_csp",
-    },
-    {
-        "name": "strict-transport-security",
-        "display": "Strict-Transport-Security",
-        "why": "Forces HTTPS; prevents SSL stripping and downgrade attacks.",
-        "owasp": "OWASP ASVS V9.1.1  -- HSTS",
-        "default": "max-age=31536000; includeSubDomains; preload",
-        "weight": 15,
-        "weak_check": "_check_hsts",
-    },
-    {
-        "name": "x-content-type-options",
-        "display": "X-Content-Type-Options",
-        "why": "Prevents MIME sniffing; stops browsers from interpreting files as different types.",
-        "owasp": "OWASP ASVS V14.4.2  -- MIME Sniffing",
-        "default": "nosniff",
-        "weight": 10,
-        "weak_check": "_check_xcto",
-    },
-    {
-        "name": "x-frame-options",
-        "display": "X-Frame-Options",
-        "why": "Prevents clickjacking by controlling iframe embedding.",
-        "owasp": "OWASP ASVS V14.4.3  -- Clickjacking",
-        "default": "DENY",
-        "weight": 10,
-        "weak_check": "_check_xfo",
-    },
-    {
-        "name": "referrer-policy",
-        "display": "Referrer-Policy",
-        "why": "Controls referrer leakage; prevents URLs with tokens from leaking to third parties.",
-        "owasp": "OWASP ASVS V13.2  -- Referrer Policy",
-        "default": "strict-origin-when-cross-origin",
-        "weight": 8,
-        "weak_check": "_check_referrer",
-    },
-    {
-        "name": "permissions-policy",
-        "display": "Permissions-Policy",
-        "why": "Restricts powerful browser APIs (camera, mic, geolocation) to reduce attack surface.",
-        "owasp": "OWASP ASVS V14.4  -- Feature Policy",
-        "default": "geolocation=(), microphone=(), camera=(), payment=()",
-        "weight": 8,
-        "weak_check": None,
-    },
-    {
-        "name": "cross-origin-opener-policy",
-        "display": "Cross-Origin-Opener-Policy",
-        "why": "Isolates browsing context; prevents Spectre-like cross-origin attacks.",
-        "owasp": "OWASP  -- Cross-Origin Isolation",
-        "default": "same-origin",
-        "weight": 8,
-        "weak_check": None,
-    },
-    {
-        "name": "cross-origin-resource-policy",
-        "display": "Cross-Origin-Resource-Policy",
-        "why": "Prevents other origins from loading your resources (images, scripts).",
-        "owasp": "OWASP  -- Cross-Origin Isolation",
-        "default": "same-origin",
-        "weight": 8,
-        "weak_check": None,
-    },
-    {
-        "name": "cross-origin-embedder-policy",
-        "display": "Cross-Origin-Embedder-Policy",
-        "why": "Requires resources to explicitly grant permission to be loaded cross-origin.",
-        "owasp": "OWASP  -- Cross-Origin Isolation",
-        "default": "require-corp",
-        "weight": 8,
-        "weak_check": None,
-    },
-    {
-        "name": "x-xss-protection",
-        "display": "X-XSS-Protection",
-        "why": "Legacy XSS filter (deprecated in modern browsers but shows security awareness).",
-        "owasp": "OWASP  -- Legacy Header",
-        "default": "0  (disable; rely on CSP instead)",
-        "weight": 5,
-        "weak_check": "_check_xxss",
-    },
-]
-
-# Dangerous headers that should NOT be present
-DANGEROUS_HEADERS = {
-    "server": "Leaks server software/version  -- aids attacker reconnaissance",
-    "x-powered-by": "Leaks framework/language  -- aids targeted exploit selection",
-    "x-aspnet-version": "Leaks ASP.NET version  -- aids targeted attacks",
-}
-
-
-# ---------------------------------------------------------------------------
-# Weak-value validators
-# ---------------------------------------------------------------------------
-
-def _check_csp(value: str) -> Optional[str]:
-    """
-    Surface-level CSP weakness detection.
-    Why: CSP with 'unsafe-inline' or 'unsafe-eval' defeats its purpose.
-    """
-    issues = []
-    val_lower = value.lower()
-    if "'unsafe-inline'" in val_lower:
-        issues.append("'unsafe-inline' allows inline scripts (XSS risk)")
-    if "'unsafe-eval'" in val_lower:
-        issues.append("'unsafe-eval' allows eval() (code injection risk)")
-    if "data:" in val_lower and "script-src" in val_lower:
-        issues.append("data: in script-src allows data: URI script injection")
-    if "*" in value and "default-src" in val_lower:
-        issues.append("Wildcard (*) in default-src is overly permissive")
-    return "; ".join(issues) if issues else None
-
-
-def _check_hsts(value: str) -> Optional[str]:
-    """Check HSTS for short max-age or missing directives."""
-    issues = []
-    m = re.search(r"max-age=(\d+)", value, re.I)
-    if m:
-        age = int(m.group(1))
-        if age < 31536000:  # less than 1 year
-            issues.append(f"max-age={age} is too short (recommend >=31536000)")
-    else:
-        issues.append("max-age directive missing")
-    if "includesubdomains" not in value.lower():
-        issues.append("includeSubDomains missing  -- subdomains not protected")
-    return "; ".join(issues) if issues else None
-
-
-def _check_xcto(value: str) -> Optional[str]:
-    if value.strip().lower() != "nosniff":
-        return f"Value should be 'nosniff', got '{value.strip()}'"
-    return None
-
-
-def _check_xfo(value: str) -> Optional[str]:
-    v = value.strip().upper()
-    if v not in ("DENY", "SAMEORIGIN") and not v.startswith("ALLOW-FROM"):
-        return f"Invalid value '{value.strip()}'; use DENY or SAMEORIGIN"
-    return None
-
-
-def _check_referrer(value: str) -> Optional[str]:
-    weak_values = {"unsafe-url", "no-referrer-when-downgrade", "origin"}
-    if value.strip().lower() in weak_values:
-        return f"'{value.strip()}' leaks path or origin info; prefer strict-origin-when-cross-origin"
-    return None
-
-
-def _check_xxss(value: str) -> Optional[str]:
-    """X-XSS-Protection is deprecated; '0' is the only safe value now."""
-    v = value.strip()
-    if v.startswith("1"):
-        return "Value '1' enables buggy XSS auditor (can be exploited); set to '0' and rely on CSP"
-    return None
-
-
-VALIDATORS = {
-    "_check_csp": _check_csp,
-    "_check_hsts": _check_hsts,
-    "_check_xcto": _check_xcto,
-    "_check_xfo": _check_xfo,
-    "_check_referrer": _check_referrer,
-    "_check_xxss": _check_xxss,
-}
-
-
-# ---------------------------------------------------------------------------
-# Core logic
-# ---------------------------------------------------------------------------
-
-def fetch_headers(url: str, insecure: bool = False, cookie: str = "") -> Dict[str, str]:
-    """Fetch response headers from the target URL."""
+def fetch(url: str, insecure: bool, cookie: str, timeout: float = 15) -> Tuple[int, Dict[str, List[str]], str]:
     ctx = ssl.create_default_context()
     if insecure:
-        ctx.check_hostname = False
-        ctx.verify_mode = ssl.CERT_NONE
-
-    req = urllib.request.Request(url, method="GET")
-    req.add_header("User-Agent", "Mozilla/5.0 (HeadersChecker/2.0)")
+        ctx.check_hostname, ctx.verify_mode = False, ssl.CERT_NONE
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (HeadersChecker/3.0)",
+                                               "Accept": "text/html,*/*;q=0.8"})
     if cookie:
         req.add_header("Cookie", cookie)
-
     try:
-        with urllib.request.urlopen(req, timeout=10, context=ctx) as resp:
-            return {k.lower(): v for k, v in resp.headers.items()}
+        resp = urllib.request.urlopen(req, timeout=timeout, context=ctx)
     except urllib.error.HTTPError as e:
-        return {k.lower(): v for k, v in e.headers.items()}
+        resp = e
+    hdrs: Dict[str, List[str]] = {}
+    for k in set(k.lower() for k in resp.headers.keys()):
+        hdrs[k] = resp.headers.get_all(k) or []
+    return resp.status if hasattr(resp, "status") else resp.code, hdrs, resp.geturl()
 
 
-def analyze(headers: Dict[str, str]) -> List[HeaderCheck]:
-    """
-    Analyze each security header for presence and value quality.
-    Why two-phase: missing is obvious, but *weak* values are equally dangerous.
-    """
-    results: List[HeaderCheck] = []
-
-    for spec in HEADER_SPECS:
-        name = spec["name"]
-        value = headers.get(name, "")
-        present = bool(value)
-
-        if not present:
-            results.append(HeaderCheck(
-                name=name,
-                display_name=spec["display"],
-                present=False,
-                value="",
-                severity="HIGH" if spec["weight"] >= 10 else "MED",
-                status="MISSING",
-                issue="Header not set",
-                why=spec["why"],
-                owasp_ref=spec["owasp"],
-                secure_default=spec["default"],
-                points=0,
-            ))
-            continue
-
-        # Present  -- check for weak values
-        issue = ""
-        weak_check = spec.get("weak_check")
-        if weak_check and weak_check in VALIDATORS:
-            issue = VALIDATORS[weak_check](value) or ""
-
-        if issue:
-            results.append(HeaderCheck(
-                name=name, display_name=spec["display"], present=True,
-                value=value, severity="MED", status="WEAK",
-                issue=issue, why=spec["why"], owasp_ref=spec["owasp"],
-                secure_default=spec["default"],
-                points=spec["weight"] // 2,  # half credit for weak
-            ))
-        else:
-            results.append(HeaderCheck(
-                name=name, display_name=spec["display"], present=True,
-                value=value, severity="PASS", status="PASS",
-                issue="", why=spec["why"], owasp_ref=spec["owasp"],
-                secure_default=spec["default"],
-                points=spec["weight"],
-            ))
-
-    return results
+# ---------------------------------------------------------------------------
+# CSP evaluator
+# ---------------------------------------------------------------------------
+def parse_csp(value: str) -> Dict[str, List[str]]:
+    out: Dict[str, List[str]] = {}
+    for part in value.split(";"):
+        toks = part.strip().split()
+        if toks and toks[0].lower() not in out:      # first occurrence wins (CSP spec)
+            out[toks[0].lower()] = [t for t in toks[1:]]
+    return out
 
 
-def check_dangerous(headers: Dict[str, str]) -> List[HeaderCheck]:
-    """Check for headers that leak information and should be removed."""
-    results: List[HeaderCheck] = []
-    for name, why in DANGEROUS_HEADERS.items():
-        if name in headers:
-            results.append(HeaderCheck(
-                name=name, display_name=name.title(), present=True,
-                value=headers[name], severity="LOW", status="REMOVE",
-                issue=why, why="Information disclosure aids attacker reconnaissance.",
-                owasp_ref="OWASP ASVS V14.3  -- Information Leakage",
-                secure_default="(remove this header)",
-                points=0,
-            ))
-    return results
+def evaluate_csp(value: str, report_only: bool = False) -> Tuple[List[Finding], int]:
+    """Return findings and a 0-30 score."""
+    f: List[Finding] = []
+    d = parse_csp(value)
+    score = 30
 
+    def add(sev: str, title: str, detail: str, fix: str, penalty: int) -> None:
+        nonlocal score
+        f.append(Finding(sev, "Content-Security-Policy", title, detail, fix))
+        score -= penalty
 
-def compute_grade(results: List[HeaderCheck]) -> tuple:
-    """
-    Compute a letter grade A-F based on points earned vs max possible.
-    Why: gives a quick summary for reports and executive communication.
-    """
-    max_points = sum(s["weight"] for s in HEADER_SPECS)
-    earned = sum(r.points for r in results if r.status in ("PASS", "WEAK"))
-    pct = (earned / max_points) * 100 if max_points else 0
-
-    if pct >= 90:
-        grade = "A"
-    elif pct >= 75:
-        grade = "B"
-    elif pct >= 55:
-        grade = "C"
-    elif pct >= 35:
-        grade = "D"
+    script = d.get("script-src-elem") or d.get("script-src") or d.get("default-src")
+    src_name = "script-src" if "script-src" in d else "default-src"
+    if script is None:
+        add("HIGH", "No script restriction", "Neither script-src nor default-src is set",
+            "Add script-src 'nonce-{random}' 'strict-dynamic'; object-src 'none'; base-uri 'none'", 25)
     else:
-        grade = "F"
-
-    return grade, int(pct)
+        low = [s.lower() for s in script]
+        has_nonce_hash = any(s.startswith(("'nonce-", "'sha256-", "'sha384-", "'sha512-")) for s in low)
+        strict_dyn = "'strict-dynamic'" in low
+        if "'unsafe-inline'" in low and not has_nonce_hash:
+            add("HIGH", "'unsafe-inline' scripts allowed",
+                f"{src_name} allows inline <script> and event handlers -> CSP gives no XSS protection",
+                "Use nonces or hashes (unsafe-inline is then ignored by modern browsers)", 20)
+        if "'unsafe-eval'" in low:
+            add("MED", "'unsafe-eval' allowed", "eval()/new Function() permitted",
+                "Refactor away from eval; use 'wasm-unsafe-eval' if only WebAssembly needs it", 5)
+        if not strict_dyn:
+            wild = [s for s in low if s in ("*", "http:", "https:", "data:", "blob:") or s.startswith("*")]
+            if wild:
+                add("HIGH", "Wildcard / scheme-only script source", f"{src_name} contains {', '.join(wild)}",
+                    "Remove wildcards; any site (or data: URL) can supply script", 15)
+            gadgets = [s for s in low for h in BYPASSABLE_HOSTS
+                       if s.rstrip("/").split("://")[-1] == h or (h.startswith("*.") and s.endswith(h[1:]))]
+            if gadgets:
+                add("MED", "Allow-listed host with known CSP bypasses", ", ".join(sorted(set(gadgets))),
+                    "Host allow-lists are bypassable via JSONP/AngularJS gadgets; prefer nonce + 'strict-dynamic'", 5)
+        if strict_dyn and not has_nonce_hash:
+            add("MED", "'strict-dynamic' without nonce/hash", "No script can be trusted to start the chain",
+                "Pair 'strict-dynamic' with a per-response nonce or hashes", 5)
+    obj = d.get("object-src", d.get("default-src"))
+    if obj is None or [o.lower() for o in obj] != ["'none'"]:
+        add("MED", "object-src not 'none'", "Plugins (<object>/<embed>) can load script-capable content",
+            "Add object-src 'none'", 3)
+    if "base-uri" not in d:
+        add("LOW", "base-uri missing", "Injected <base href> can redirect relative script URLs (defeats nonces)",
+            "Add base-uri 'none' (or 'self')", 2)
+    if "require-trusted-types-for" in d:
+        f.append(Finding("INFO", "Content-Security-Policy", "Trusted Types enforced",
+                         "Strong DOM-XSS defence", ""))
+    if report_only:
+        f.append(Finding("MED", "Content-Security-Policy-Report-Only", "CSP is report-only",
+                         "Violations are reported but NOT blocked", "Promote to Content-Security-Policy once clean"))
+        score = min(score, 8)
+    return f, max(score, 0)
 
 
 # ---------------------------------------------------------------------------
-# Reporting
+# Analysis
 # ---------------------------------------------------------------------------
+def analyse(url: str, h: Dict[str, List[str]]) -> Tuple[List[Finding], int]:
+    f: List[Finding] = []
+    score = 0
+    https = urllib.parse.urlsplit(url).scheme == "https"
+    one = lambda n: ", ".join(h.get(n, []))   # noqa: E731
 
-def print_report(url: str, results: List[HeaderCheck], dangerous: List[HeaderCheck],
-                 grade: str, score: int) -> None:
-    print("=== Security Headers Hardening Checker ===")
-    print(f"Target: {url}")
-    print(f"Grade : {grade} ({score}/100)\n")
+    # CSP (30)
+    csp_values = h.get("content-security-policy", [])
+    csp_joined = "; ".join(csp_values)
+    if csp_values:
+        cf, cs = evaluate_csp(csp_values[0] if len(csp_values) == 1 else csp_joined)
+        f += cf
+        score += cs
+        if not cf or all(x.severity in ("INFO", "LOW") for x in cf):
+            f.append(Finding("PASS", "Content-Security-Policy", "Strong CSP", csp_joined[:100], ""))
+    elif h.get("content-security-policy-report-only"):
+        cf, cs = evaluate_csp(h["content-security-policy-report-only"][0], report_only=True)
+        f += cf
+        score += cs
+    else:
+        f.append(Finding("HIGH", "Content-Security-Policy", "Missing",
+                         "No CSP: any injected script runs with full privileges",
+                         "Start with: script-src 'nonce-{random}' 'strict-dynamic'; object-src 'none'; "
+                         "base-uri 'none'; frame-ancestors 'self' (roll out in Report-Only first)"))
 
-    # Group by status
-    for r in results:
-        if r.status == "MISSING":
-            print(f"[{r.severity}] {r.display_name}  -- MISSING")
-            print(f"  Why    : {r.why}")
-            print(f"  Default: {r.secure_default}")
-            print(f"  OWASP  : {r.owasp_ref}")
-        elif r.status == "WEAK":
-            print(f"[{r.severity}] {r.display_name}  -- WEAK")
-            print(f"  Value  : {r.value}")
-            print(f"  Issue  : {r.issue}")
-            print(f"  Default: {r.secure_default}")
+    # Clickjacking (15): XFO or frame-ancestors
+    fa = parse_csp(csp_joined).get("frame-ancestors")
+    xfo = one("x-frame-options").upper()
+    if fa is not None:
+        if "*" in fa or "https:" in fa:
+            f.append(Finding("MED", "frame-ancestors", "Framing allowed from any site", " ".join(fa),
+                             "Use 'none' or 'self' (plus specific partners)"))
+            score += 5
         else:
-            print(f"[PASS] {r.display_name}: {r.value[:60]} OK")
-        print()
+            score += 15
+            f.append(Finding("PASS", "frame-ancestors", "Clickjacking protected (CSP)", " ".join(fa), ""))
+    elif xfo in ("DENY", "SAMEORIGIN"):
+        score += 15
+        f.append(Finding("PASS", "X-Frame-Options", "Clickjacking protected", xfo, ""))
+    else:
+        f.append(Finding("MED" if not xfo else "MED", "X-Frame-Options / frame-ancestors",
+                         "No clickjacking protection" if not xfo else f"Invalid value '{xfo}' (ALLOW-FROM is obsolete)",
+                         "Page can be framed by any site", "Add CSP frame-ancestors 'self' (and/or X-Frame-Options: DENY)"))
 
-    if dangerous:
-        print("Information leakage (should remove):")
-        for d in dangerous:
-            print(f"  [LOW] {d.name}: {d.value}")
-            print(f"    Issue: {d.issue}")
-        print()
+    # HSTS (20)
+    hsts = one("strict-transport-security")
+    if not https:
+        f.append(Finding("HIGH", "Strict-Transport-Security", "Site not served over HTTPS",
+                         "HSTS cannot apply; traffic is interceptable", "Serve over HTTPS and redirect HTTP"))
+    elif not hsts:
+        f.append(Finding("HIGH", "Strict-Transport-Security", "Missing",
+                         "First visit and any http:// link can be SSL-stripped",
+                         "max-age=31536000; includeSubDomains; preload"))
+    else:
+        m = re.search(r"max-age\s*=\s*\"?(\d+)", hsts, re.I)
+        age = int(m.group(1)) if m else 0
+        sub = "includesubdomains" in hsts.lower()
+        pts = 20
+        if age < 15552000:
+            f.append(Finding("MED", "Strict-Transport-Security", f"max-age too short ({age}s)",
+                             "Protection lapses quickly", "Use >= 31536000 (1 year)"))
+            pts -= 10
+        if not sub:
+            f.append(Finding("LOW", "Strict-Transport-Security", "includeSubDomains missing",
+                             "Subdomains (and cookie-tossing via them) unprotected", "Add includeSubDomains"))
+            pts -= 5
+        if age >= 31536000 and sub and "preload" in hsts.lower():
+            f.append(Finding("PASS", "Strict-Transport-Security", "Preload-eligible", hsts,
+                             "Submit at hstspreload.org if not listed"))
+        score += max(pts, 0)
 
-    # Educational footer
-    print("=" * 55)
-    print("Security headers explained (interview-ready):")
-    print()
-    print("  CSP: The most impactful header  -- prevents XSS even if input validation fails.")
-    print("  HSTS: Once set, browser refuses HTTP for that domain (protects from MITM).")
-    print("  X-Content-Type-Options: nosniff prevents browser from guessing MIME types.")
-    print("  COOP/CORP/COEP: Modern cross-origin isolation; required for SharedArrayBuffer.")
-    print("  X-XSS-Protection: DEPRECATED  -- disable it (set to 0) and rely on CSP instead.")
-    print()
-    print("  Implementation tips:")
-    print("    - Add headers at reverse-proxy level (nginx/Cloudflare) for consistency")
-    print("    - CSP: start with report-only mode to avoid breaking functionality")
-    print("    - HSTS: start with short max-age, increase after confirming HTTPS works")
-    print()
-    print("  Limitations:")
-    print("    - Headers may differ per path, content-type, or authenticated state")
-    print("    - CSP effectiveness depends on application-specific sources")
-    print("    - This tool doesn't test header injection vulnerabilities")
+    # X-Content-Type-Options (10)
+    xcto = one("x-content-type-options").lower()
+    if xcto == "nosniff":
+        score += 10
+    else:
+        f.append(Finding("LOW" if not xcto else "MED", "X-Content-Type-Options",
+                         "Missing" if not xcto else f"Invalid value '{xcto}'",
+                         "Browsers may MIME-sniff uploads into executable types", "X-Content-Type-Options: nosniff"))
+
+    # Referrer-Policy (8) -- browsers default to strict-origin-when-cross-origin since 2021
+    rp = one("referrer-policy").lower().split(",")[-1].strip()
+    if rp in ("unsafe-url", "no-referrer-when-downgrade"):
+        f.append(Finding("MED", "Referrer-Policy", f"Leaky policy '{rp}'",
+                         "Full URLs (incl. tokens in query strings) sent to third parties",
+                         "strict-origin-when-cross-origin or no-referrer"))
+    else:
+        score += 8
+        if not rp:
+            f.append(Finding("INFO", "Referrer-Policy", "Not set (browser default strict-origin-when-cross-origin applies)",
+                             "", "Set explicitly for older browsers"))
+
+    # Permissions-Policy (7)
+    if one("permissions-policy"):
+        score += 7
+    else:
+        f.append(Finding("LOW", "Permissions-Policy", "Missing",
+                         "Injected/third-party frames may request camera, mic, geolocation, etc.",
+                         "Permissions-Policy: camera=(), microphone=(), geolocation=(), payment=()"))
+
+    # COOP (5), CORP (5): useful hardening, LOW when missing. COEP: informational only.
+    if one("cross-origin-opener-policy"):
+        score += 5
+    else:
+        f.append(Finding("LOW", "Cross-Origin-Opener-Policy", "Missing",
+                         "Cross-window attacks (tabnabbing, XS-Leaks via window references)",
+                         "Cross-Origin-Opener-Policy: same-origin (or same-origin-allow-popups for OAuth popups)"))
+    if one("cross-origin-resource-policy"):
+        score += 5
+    else:
+        f.append(Finding("INFO", "Cross-Origin-Resource-Policy", "Not set",
+                         "Other sites can embed your resources (Spectre-style leaks)", "same-site or same-origin"))
+    if not one("cross-origin-embedder-policy"):
+        f.append(Finding("INFO", "Cross-Origin-Embedder-Policy", "Not set",
+                         "Only needed for cross-origin isolation (SharedArrayBuffer, precise timers)", ""))
+
+    # Deprecated / harmful
+    xxss = one("x-xss-protection")
+    if xxss and not xxss.strip().startswith("0"):
+        f.append(Finding("LOW", "X-XSS-Protection", f"Enabled ('{xxss}')",
+                         "The XSS Auditor was removed from browsers; where present it enabled XS-Leaks",
+                         "Remove the header or set it to 0; rely on CSP"))
+    for dep, why in (("expect-ct", "Expect-CT is obsolete (CT is enforced by default)"),
+                     ("public-key-pins", "HPKP was removed from browsers; risk of self-DoS"),
+                     ("feature-policy", "Replaced by Permissions-Policy")):
+        if one(dep):
+            f.append(Finding("INFO", dep, "Deprecated header", why, "Remove it"))
+
+    # Information leakage
+    server = one("server")
+    if re.search(r"\d", server):
+        f.append(Finding("LOW", "Server", "Version disclosed", server, "Hide version (e.g. server_tokens off)"))
+    for leak in ("x-powered-by", "x-aspnet-version", "x-aspnetmvc-version", "x-generator"):
+        if one(leak):
+            f.append(Finding("LOW", leak, "Technology disclosed", one(leak), "Remove the header"))
+
+    # Cookies (quick view; see cookie-security tool for depth)
+    for c in h.get("set-cookie", []):
+        attrs = [a.strip().split("=")[0].lower() for a in c.split(";")[1:]]
+        name = c.split("=", 1)[0]
+        miss = [a for a in ("secure", "httponly", "samesite") if a not in attrs]
+        if miss and https:
+            f.append(Finding("MED" if "secure" in miss else "LOW", "Set-Cookie",
+                             f"Cookie '{name}' missing {', '.join(miss)}", c[:80], "Set Secure; HttpOnly; SameSite=Lax"))
+    return f, min(score, 100)
 
 
-# ---------------------------------------------------------------------------
-# CLI
-# ---------------------------------------------------------------------------
+def grade(score: int, findings: List[Finding]) -> str:
+    highs = sum(1 for x in findings if x.severity == "HIGH")
+    g = "A+" if score >= 95 else "A" if score >= 85 else "B" if score >= 70 else "C" if score >= 55 \
+        else "D" if score >= 40 else "F"
+    if highs and g in ("A+", "A", "B"):
+        g = "C"          # a HIGH finding caps the grade
+    return g
+
 
 def main() -> None:
-    parser = argparse.ArgumentParser(
-        description="Security headers hardening checker with grading and weak-value analysis",
-    )
-    parser.add_argument("--url", required=True, help="Target URL")
-    parser.add_argument("--cookie", default="", help="Cookie header for authenticated checks")
-    parser.add_argument("--insecure", action="store_true", help="Skip TLS verification")
-    parser.add_argument("--output-json", help="Write JSON report to file")
-
-    args = parser.parse_args()
-
-    headers = fetch_headers(args.url, args.insecure, args.cookie)
-    results = analyze(headers)
-    dangerous = check_dangerous(headers)
-    grade, score = compute_grade(results)
-
-    print_report(args.url, results, dangerous, grade, score)
-
-    if args.output_json:
-        report = {
-            "url": args.url,
-            "grade": grade,
-            "score": score,
-            "headers": [asdict(r) for r in results],
-            "dangerous": [asdict(d) for d in dangerous],
-        }
-        with open(args.output_json, "w", encoding="utf-8") as f:
-            json.dump(report, f, indent=2)
-        print(f"\nJSON report written to {args.output_json}")
+    ap = argparse.ArgumentParser(description="Security headers checker with CSP evaluation")
+    ap.add_argument("--url", required=True)
+    ap.add_argument("--cookie", default="")
+    ap.add_argument("--insecure", action="store_true")
+    ap.add_argument("--fail-on", choices=["HIGH", "MED", "LOW"], help="Exit 1 if a finding at/above this level")
+    ap.add_argument("--output-json")
+    a = ap.parse_args()
+    try:
+        status, hdrs, final = fetch(a.url, a.insecure, a.cookie)
+    except (urllib.error.URLError, OSError) as exc:
+        print(f"  Could not fetch {a.url}: {exc}")
+        sys.exit(2)
+    findings, score = analyse(final, hdrs)
+    g = grade(score, findings)
+    findings.sort(key=lambda x: SEV_ORDER[x.severity])
+    print("=== Security Headers Hardening Checker v2 ===")
+    print(f"  URL   : {a.url}" + (f"  ->  {final}" if final != a.url else ""))
+    print(f"  Status: {status}")
+    print(f"  Grade : {g}  ({score}/100)\n")
+    for x in findings:
+        print(f"  [{x.severity:<4}] {x.header}: {x.title}")
+        if x.detail:
+            print(f"         {x.detail}")
+        if x.fix and x.severity != "PASS":
+            print(f"         fix: {x.fix}")
+    if a.output_json:
+        with open(a.output_json, "w", encoding="utf-8") as fh:
+            json.dump({"url": a.url, "final_url": final, "status": status, "grade": g, "score": score,
+                       "findings": [asdict(x) for x in findings],
+                       "headers": {k: v for k, v in hdrs.items()}}, fh, indent=2)
+    if a.fail_on:
+        lim = SEV_ORDER[a.fail_on]
+        sys.exit(1 if any(SEV_ORDER[x.severity] <= lim for x in findings) else 0)
 
 
 if __name__ == "__main__":

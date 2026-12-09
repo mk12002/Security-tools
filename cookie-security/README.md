@@ -1,47 +1,42 @@
 # Cookie Security Analyzer
 
-## Problem Statement
-Cookies store session identifiers and tokens. Missing security attributes (Secure, HttpOnly, SameSite) enable session hijacking, XSS cookie theft, and CSRF attacks.
+> `cookie-security/cookie_analyzer.py` - Updated in v2
 
-## Threat Model
-- **Attacker**: Network attacker (MITM for missing Secure), XSS attacker (missing HttpOnly), cross-site attacker (missing SameSite)
-- **Techniques**: Session hijacking, cookie theft via JavaScript, CSRF riding
-- **Goal**: Steal or abuse session cookies
+## Problem
+Session theft via XSS, CSRF and network interception is usually enabled by missing cookie attributes.
 
-## What the Tool Does
-Fetches a URL and performs per-cookie security analysis:
-1. Parses each Set-Cookie header individually (handles Expires commas correctly)
-2. Checks Secure, HttpOnly, SameSite attributes
-3. Flags SameSite=None as equivalent to missing
-4. Analyzes Domain scope (overly broad = subdomain takeover risk)
-5. Validates __Host- and __Secure- prefix requirements
-6. Checks cookie lifetime (long-lived session cookies = replay risk)
-7. Identifies session-like cookies for elevated severity
+## Threat model
+Script reads a cookie without HttpOnly, a cross-site request carries it without SameSite, or it travels over HTTP without Secure.
 
-## Detection Logic
-- Per-cookie attribute extraction from raw Set-Cookie header
-- Session detection: name matching common patterns (session, sid, token, auth)
-- Severity: session cookies missing critical flags = HIGH; preference cookies = MED
-- __Host- prefix validation: must have Secure, Path=/, no Domain
+## What it does
+- Follows redirects manually and inspects cookies set on **every hop** (e.g. on logout/login redirects)
+- Exact attribute parsing: Secure, HttpOnly, SameSite (None without Secure is rejected by browsers), Domain/Path scope, `__Host-`/`__Secure-` prefixes, lifetime
+- Partitioned (CHIPS) cookies, low-entropy session values, JWTs and client-side state in cookie values, duplicate names
+- Offline mode: `--raw` / `--raw-file` Set-Cookie headers; `--cookie` for authenticated pages
 
-## Example Usage
+## Usage
 ```bash
-python cookie_analyzer.py --url https://example.com
-python cookie_analyzer.py --url https://example.com/login --output-json cookies.json
+python cookie_analyzer.py --url https://example.com/login
+python cookie_analyzer.py --raw "sid=abc; Path=/; SameSite=None"
+python cookie_analyzer.py --url https://app/account --cookie "sid=..." --output-json c.json
 ```
 
-## Risks & False Positives
-- Some cookies intentionally lack HttpOnly (needed by client-side JS)
-- SameSite defaults vary by browser (Chrome defaults to Lax since 2020)
-- Broad domain may be intentional for SSO architectures
+## How detection works
+- Each Set-Cookie header is parsed individually (they are never comma-joined), then scored per cookie; session-like names get stricter rules.
+
+## Output and exit codes
+Human-readable report on stdout; `--output-json` where listed in `--help`. Exit codes: `1` when HIGH findings exist.
+
+## What changed in v2
+- Multiple Set-Cookie headers were merged and mis-parsed in v1; fixed.
+- Redirect-hop capture, CHIPS, entropy, JWT detection, offline mode.
 
 ## Limitations
-- Only analyzes cookies from a single GET response
-- Cannot detect server-side session fixation or rotation
-- HttpOnly detection limited by Python's cookie parsing
+- Cookies set by JavaScript (`document.cookie`) are not visible.
 
-## Interview Talking Points
-- "Missing Secure means the cookie travels over HTTP — a coffee-shop MITM can steal it"
-- "SameSite=None is worse than missing because it's an explicit opt-out of CSRF protection"
-- "__Host- prefix is the strongest cookie binding — it guarantees origin-locked, Secure, no domain"
-- "I check lifetime because a session cookie with Max-Age=30d gives attackers a huge replay window"
+## References
+- [RFC 6265bis](https://datatracker.ietf.org/doc/draft-ietf-httpbis-rfc6265bis/)
+- [CHIPS](https://developer.mozilla.org/en-US/docs/Web/Privacy/Privacy_sandbox/Partitioned_cookies)
+
+---
+Part of the [Security Tools Portfolio](../README.md). Run the test suite with `python -m pytest tests`.

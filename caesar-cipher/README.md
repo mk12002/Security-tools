@@ -1,60 +1,39 @@
-# 🔤 Caesar Cipher Tool
+# Caesar Cipher + Cryptanalysis
 
-> **Classical encryption for education — understanding why simple ciphers fail**
+> `caesar-cipher/caesar_cipher.py` - Updated in v2
 
-## What It Does
+## Problem
+A teaching tool for why classical ciphers fail: 26 keys means brute force is instant, and letter frequencies survive encryption.
 
-Encrypts and decrypts text using the Caesar Cipher (shift cipher), with brute-force
-decoding and frequency analysis to demonstrate why classical ciphers are insecure.
+## Threat model
+Ciphertext-only attacker recovers the plaintext by brute force or frequency analysis.
 
-## Security Relevance
-
-- **Foundation of cryptanalysis**: Understanding substitution ciphers is prerequisite
-  to understanding modern encryption
-- **Brute-force attacks**: With only 26 possible keys, exhaustive search is instant
-- **Frequency analysis**: Statistical attack that breaks any monoalphabetic cipher
-- **Key lesson**: Security depends on key space size, not algorithm secrecy
-
-## Features
-
-| Feature | Description |
-|---------|-------------|
-| Encrypt | Shift plaintext by configurable amount (0-25) |
-| Decrypt | Reverse shift to recover original text |
-| Brute-force | Try all 26 shifts with frequency scoring |
-| Frequency analysis | Statistical analysis to auto-detect shift |
-| Case preservation | Maintains upper/lowercase |
-| Non-alpha passthrough | Numbers, spaces, symbols unchanged |
+## What it does
+- Encrypt / decrypt / brute force all 26 shifts
+- Frequency analysis that infers the shift by **chi-squared fit** across all shifts
+- Input from `--text`, `--file`, or stdin (`--file -`)
+- JSON output
 
 ## Usage
-
 ```bash
-# Encrypt
-python caesar_cipher.py --mode encrypt --text "Hello World" --shift 3
-
-# Decrypt
-python caesar_cipher.py --mode decrypt --text "Khoor Zruog" --shift 3
-
-# Brute-force (try all shifts)
-python caesar_cipher.py --mode bruteforce --text "Khoor Zruog"
-
-# Frequency analysis
-python caesar_cipher.py --mode frequency --text "Khoor Zruog"
-
-# Export JSON
-python caesar_cipher.py --mode encrypt --text "Secret" --shift 7 --output-json report.json
+python caesar_cipher.py --mode encrypt --text "attack at dawn" --shift 7
+python caesar_cipher.py --mode bruteforce --text "haahjr ha khdu"
+echo "haahjr ha khdu aol wshu" | python caesar_cipher.py --mode frequency --file -
 ```
 
-## Interview Talking Points
+## How detection works
+- Each candidate shift is scored by chi-squared distance from English letter frequencies; the best fit wins.
 
-1. **"Why is Caesar cipher insecure?"** — Only 26 possible keys; brute-force is instant
-2. **"What is frequency analysis?"** — Statistical attack using known letter distributions
-3. **"How does this relate to modern crypto?"** — AES has 2^256 keys vs Caesar's 26
-4. **"What's ROT13?"** — Caesar with shift=13; self-inverse (encrypt = decrypt)
+## Output and exit codes
+Human-readable report on stdout; `--output-json` where listed in `--help`. Exit codes: Always 0.
+
+## What changed in v2
+- Frequency mode used "most common letter = e", which is wrong for many short texts; replaced with chi-squared fitting.
+- File/stdin input; shift normalised modulo 26.
 
 ## Limitations
+- Short texts (< ~20 letters) can still be mis-scored.
+- English frequencies only.
 
-- Trivially broken — educational only
-- Frequency analysis needs longer text for accuracy
-- Only handles ASCII letters
-- Does not cover polyalphabetic ciphers (Vigenère)
+---
+Part of the [Security Tools Portfolio](../README.md). Run the test suite with `python -m pytest tests`.

@@ -1,47 +1,41 @@
 # SSRF Detection Tester
 
-## Problem Statement
-SSRF (Server-Side Request Forgery) lets attackers make the server perform internal network requests, exposing private services and cloud metadata credentials. It's a critical vulnerability in cloud environments.
+> `ssrf-testing/ssrf_tester.py` - Updated in v2
 
-## Threat Model
-- **Attacker**: External user who can supply URLs to server-side fetchers (image importers, webhooks, PDF generators)
-- **Techniques**: Internal IP injection, bypass encodings, cloud metadata access
-- **Goal**: Access internal services, steal IAM credentials, read local files
+## Problem
+SSRF turns a URL parameter into access to internal services and cloud metadata credentials.
 
-## What the Tool Does
-Injects 14 categorized payloads and compares responses against a safe baseline:
-1. **Localhost variants** — 127.0.0.1, localhost, decimal IP, hex IP, octal, IPv6, shortened
-2. **Cloud metadata** — AWS (169.254.169.254), Azure IMDS, GCP metadata
-3. **Private networks** — 10.x, 192.168.x
-4. **Protocol tricks** — file://, DNS rebinding (nip.io)
+## Threat model
+Requests to 169.254.169.254 / metadata.google.internal steal cloud credentials; internal admin panels; parser confusion bypasses allowlists.
 
-Multi-signal analysis: timing, size, status, content keywords, errors.
+## What it does
+- Two failure controls (`.invalid` host, TEST-NET IP) so differences are meaningful
+- Payload groups: loopback (encodings), metadata (AWS, ECS, GCP, Azure, DigitalOcean, Oracle, Alibaba, Kubernetes), internal ranges, schemes, URL-parser confusion against `--allowed-host`
+- Provider response signatures
+- Blind SSRF via `--callback-url`; `--redirector` bypass
+- GET/POST/JSON bodies, headers, cookies
 
-## Detection Logic
-- Establish baseline with safe external URL (example.com)
-- Send each payload and measure response time, size, status, content
-- Compare against baseline: timing delta >800ms, size delta >200 bytes, status change
-- Scan response body for metadata keywords (iam, access-key, token, etc.)
-- Categorize payloads by what WAF bypass they test
-
-## Example Usage
+## Usage
 ```bash
-python ssrf_tester.py --url "https://target/api/fetch" --param url
-python ssrf_tester.py --url "https://target/api/fetch" --param url --cookie "sess=abc" --output-json report.json
+python ssrf_tester.py --url https://app/fetch --param url
+python ssrf_tester.py --url https://app/api/preview --method POST --json --param link --callback-url https://oast.example/x
 ```
 
-## Risks & False Positives
-- Network jitter causes timing false positives
-- Some apps sanitize all URLs uniformly (no differential signal)
-- Bypass encodings may trigger WAF alerts in production
+## How detection works
+- A probe is flagged only when its response differs from both failure controls and/or matches a metadata signature.
+
+## Output and exit codes
+Human-readable report on stdout; `--output-json` where listed in `--help`. Exit codes: `1` on HIGH/CRITICAL findings, `2` endpoint unreachable.
+
+## What changed in v2
+- Rewritten with controls, provider signatures and confusion payloads.
 
 ## Limitations
-- Detection-only; does not exfiltrate data or exploit
-- Cannot confirm blind SSRF without out-of-band channels
-- POST body injection requires --method POST
+- Blind SSRF needs your own callback endpoint.
+- Does not retrieve credentials (stops at proof of reachability).
 
-## Interview Talking Points
-- "I test bypass encodings because WAFs often block '127.0.0.1' literally but miss decimal (2130706433)"
-- "Cloud metadata SSRF is critical — one request can steal IAM tokens with full AWS account access"
-- "IMDSv2 mitigates basic SSRF by requiring a PUT-based token before metadata access"
-- "Baseline comparison reduces false positives — timing is only meaningful relative to known-safe"
+## References
+- [OWASP SSRF Prevention Cheat Sheet](https://cheatsheetseries.owasp.org/cheatsheets/Server_Side_Request_Forgery_Prevention_Cheat_Sheet.html)
+
+---
+Part of the [Security Tools Portfolio](../README.md). Run the test suite with `python -m pytest tests`.

@@ -131,7 +131,20 @@ STARTUP_REGISTRY_KEYS = [
     r"SOFTWARE\Microsoft\Windows\CurrentVersion\RunOnce",
     r"SOFTWARE\Microsoft\Windows\CurrentVersion\RunServices",
     r"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Shell Folders\Startup",
+    # Why these extra keys: commodity stealers (Agent Tesla, Snake, etc.)
+    # use the 32-bit view and policy Run keys to dodge naive checks.
+    r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Run",
+    r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\RunOnce",
+    r"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Explorer\Run",
+    r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon",
 ]
+
+# Persistence values that point at user-writable folders are suspicious
+# regardless of the binary's name.
+SUSPICIOUS_LAUNCH_DIRS = re.compile(
+    r"(?i)\\(?:appdata\\local\\temp|appdata\\roaming|users\\public|programdata"
+    r"|windows\\temp|downloads)\\[^\\]+\.(?:exe|scr|vbs|js|ps1|bat|cmd|hta)"
+    r"|powershell.*-(?:enc|encodedcommand|w(?:indowstyle)? hidden)|mshta|wscript|rundll32.*,")
 
 
 # ---------------------------------------------------------------------------
@@ -265,6 +278,37 @@ def scan_startup() -> List[Detection]:
                                     ))
                                     break
 
+                            if reg_path.endswith("Winlogon"):
+                                # Only Shell/Userinit matter here, and only when
+                                # they deviate from the defaults.
+                                if name.lower() not in ("shell", "userinit"):
+                                    i += 1
+                                    continue
+                                if value_lower.strip().rstrip(",") in (
+                                        "explorer.exe",
+                                        r"c:\windows\system32\userinit.exe"):
+                                    i += 1
+                                    continue
+                                detections.append(Detection(
+                                    category="startup", severity="HIGH",
+                                    name=f"Modified Winlogon {name}",
+                                    details="Winlogon Shell/Userinit differs from the default "
+                                            "(MITRE T1547.004)",
+                                    evidence=f"Value: {value}",
+                                    remediation="Restore the default value and investigate the "
+                                                "extra program."))
+                                i += 1
+                                continue
+
+                            if SUSPICIOUS_LAUNCH_DIRS.search(str(value)):
+                                detections.append(Detection(
+                                    category="startup", severity="MEDIUM",
+                                    name=f"Startup entry launches from user-writable path: {name}",
+                                    details=f"{hive_name}\\{reg_path} (MITRE T1547.001)",
+                                    evidence=f"Value: {value}",
+                                    remediation="Confirm the publisher; malware favours "
+                                                "AppData/Temp and script hosts."))
+
                             for pattern in SUSPICIOUS_PROCESS_PATTERNS:
                                 if re.search(pattern, value_lower):
                                     detections.append(Detection(
@@ -322,6 +366,10 @@ def _scan_unix_startup() -> List[Detection]:
         "/etc/xdg/autostart",
         os.path.expanduser("~/Library/LaunchAgents"),  # macOS
         "/Library/LaunchAgents",  # macOS
+        "/Library/LaunchDaemons",  # macOS
+        os.path.expanduser("~/.config/systemd/user"),
+        "/etc/systemd/system",
+        "/etc/cron.d",
     ]
 
     for sdir in startup_dirs:
@@ -343,73 +391,245 @@ def _scan_unix_startup() -> List[Detection]:
 
 
 # ---------------------------------------------------------------------------
-# Keyboard hook detection (Windows)
+# PE import-table analysis (Windows) / input-device access (Linux)
 # ---------------------------------------------------------------------------
+# Why imports instead of names: renaming a binary defeats every name list,
+# but a keylogger still has to *call* the APIs that capture input. Reading
+# the import table of each running executable is cheap, needs no admin
+# rights and no third-party library.
+
+# Capture primitives and what makes them suspicious in combination.
+CAPTURE_APIS = {
+    "setwindowshookexa", "setwindowshookexw",      # WH_KEYBOARD_LL hooks
+    "getasynckeystate", "getkeyboardstate",       # key polling loops
+    "registerrawinputdevices", "getrawinputdata",  # raw input capture
+}
+EXFIL_APIS = {
+    "internetopena", "internetopenw", "httpsendrequesta", "httpsendrequestw",
+    "winhttpopen", "urldownloadtofilea", "urldownloadtofilew", "send", "wsasend",
+    "internetwritefile", "ftpputfilea", "ftpputfilew",
+}
+CLIPBOARD_SCREEN_APIS = {"getclipboarddata", "bitblt", "setclipboardviewer",
+                          "addclipboardformatlistener"}
+# Why ShowWindow is not here: nearly every GUI program imports it.
+STEALTH_APIS = {"freeconsole", "setfileattributesa", "setfileattributesw"}
+
+
+def pe_imports(path: str, max_bytes: int = 64 * 1024 * 1024) -> Set[str]:
+    """Return lower-cased imported function names of a PE file (by-name only).
+
+    Minimal parser: DOS header -> NT headers -> import data directory -> walk
+    IMAGE_IMPORT_DESCRIPTORs. Handles PE32 and PE32+. Returns an empty set
+    for anything malformed rather than raising.
+    """
+    import struct
+    try:
+        if os.path.getsize(path) > max_bytes:
+            return set()
+        with open(path, "rb") as fh:
+            data = fh.read()
+    except OSError:
+        return set()
+    try:
+        if data[:2] != b"MZ":
+            return set()
+        pe = struct.unpack_from("<I", data, 0x3C)[0]
+        if data[pe:pe + 4] != b"PE\0\0":
+            return set()
+        nsec = struct.unpack_from("<H", data, pe + 6)[0]
+        opt_size = struct.unpack_from("<H", data, pe + 20)[0]
+        opt = pe + 24
+        magic = struct.unpack_from("<H", data, opt)[0]
+        is64 = magic == 0x20B
+        dd = opt + (112 if is64 else 96)
+        imp_rva = struct.unpack_from("<I", data, dd + 8)[0]
+        if not imp_rva:
+            return set()
+        sections = []
+        sec = opt + opt_size
+        for i in range(nsec):
+            off = sec + i * 40
+            vsize, vaddr, rsize, raw = struct.unpack_from("<IIII", data, off + 8)
+            sections.append((vaddr, max(vsize, rsize), raw))
+
+        def rva2off(rva: int) -> int:
+            for vaddr, size, raw in sections:
+                if vaddr <= rva < vaddr + size:
+                    return rva - vaddr + raw
+            raise ValueError("rva outside sections")
+
+        names: Set[str] = set()
+        desc = rva2off(imp_rva)
+        thunk_size, flag = (8, 1 << 63) if is64 else (4, 1 << 31)
+        for _ in range(512):  # descriptors
+            oft, _ts, _fc, name_rva, ft = struct.unpack_from("<IIIII", data, desc)
+            if not (oft or name_rva or ft):
+                break
+            t = rva2off(oft or ft)
+            for _ in range(4096):  # thunks
+                val = struct.unpack_from("<Q" if is64 else "<I", data, t)[0]
+                if not val:
+                    break
+                if not val & flag:
+                    hint_off = rva2off(val & 0x7FFFFFFF)
+                    end = data.index(b"\0", hint_off + 2)
+                    names.add(data[hint_off + 2:end].decode("ascii", "ignore").lower())
+                t += thunk_size
+            desc += 20
+        return names
+    except (struct.error, ValueError, IndexError):
+        return set()
+
+
+def _windows_process_paths() -> List[Dict[str, str]]:
+    """List running processes with executable paths via PowerShell CIM.
+
+    Why not wmic: WMIC is deprecated and is removed by default from
+    Windows 11 24H2 onwards; Get-CimInstance is the supported replacement.
+    """
+    cmd = ["powershell", "-NoProfile", "-NonInteractive", "-Command",
+           "Get-CimInstance Win32_Process | Select-Object ProcessId,Name,ExecutablePath,"
+           "CommandLine | ConvertTo-Json -Compress"]
+    try:
+        out = subprocess.run(cmd, capture_output=True, text=True, timeout=60).stdout
+        rows = json.loads(out or "[]")
+    except (subprocess.TimeoutExpired, FileNotFoundError, OSError, ValueError):
+        return []
+    if isinstance(rows, dict):
+        rows = [rows]
+    return [{"pid": str(r.get("ProcessId", "")), "name": r.get("Name") or "",
+             "path": r.get("ExecutablePath") or "", "cmd": r.get("CommandLine") or ""}
+            for r in rows]
+
+
+# Locations where legitimately installed software rarely runs from. A
+# capture-capable binary running from here is far more suspicious.
+USER_WRITABLE_HINTS = ("\\appdata\\local\\temp\\", "\\appdata\\roaming\\", "\\downloads\\",
+                       "\\users\\public\\", "\\programdata\\", "\\windows\\temp\\")
+
+
+def _classify_imports(imports: Set[str]) -> tuple:
+    cap = imports & CAPTURE_APIS
+    ex = imports & EXFIL_APIS
+    clip = imports & CLIPBOARD_SCREEN_APIS
+    stealth = imports & STEALTH_APIS
+    return cap, ex, clip, stealth
+
 
 def scan_keyboard_hooks() -> List[Detection]:
     """
-    Detect keyboard hooks using Windows API.
-    Why: Software keyloggers typically install a low-level keyboard hook
-    (SetWindowsHookEx with WH_KEYBOARD_LL) to intercept all keystrokes
-    before they reach the target application.
+    Find running programs able to capture keystrokes.
+    Windows: import-table scan of each running executable for hook/polling
+    APIs, scored by co-occurring exfiltration APIs and launch location.
+    Linux: processes holding /dev/input/event* open, and /etc/ld.so.preload.
     """
     detections: List[Detection] = []
+    system = platform.system()
 
-    if platform.system() != "Windows":
+    if system == "Linux":
+        return _scan_linux_input()
+    if system != "Windows":
         detections.append(Detection(
-            category="hook", severity="INFO",
-            name="Hook detection skipped",
-            details="Keyboard hook detection is Windows-specific",
-            evidence="N/A",
-            remediation="Run on Windows for hook detection",
-        ))
+            category="hook", severity="INFO", name="Hook detection skipped",
+            details="macOS: review System Settings > Privacy & Security > Input "
+                    "Monitoring and Accessibility; any unexpected app there can log keys.",
+            evidence="N/A", remediation="Revoke Input Monitoring for unknown apps"))
         return detections
 
-    try:
-        import ctypes
-        from ctypes import wintypes
-
-        user32 = ctypes.windll.user32
-
-        # Check for keyboard hooks by enumerating window messages
-        # WH_KEYBOARD_LL = 13
-        # We can't directly enumerate hooks, but we can check for
-        # suspicious DLLs loaded into processes
-
-        # Alternative: Check for processes with keyboard-related DLLs
-        result = subprocess.run(
-            ["wmic", "process", "get", "name,commandline", "/format:csv"],
-            capture_output=True, text=True, timeout=30,
-        )
-
-        for line in result.stdout.strip().split('\n'):
-            line_lower = line.lower()
-            hook_indicators = [
-                "setwindowshookex", "keyboard_ll", "wh_keyboard",
-                "getasynckeystate", "getkeystate", "getkeynamtext",
-                "keybd_event", "sendinput",
-            ]
-            for indicator in hook_indicators:
-                if indicator in line_lower:
-                    detections.append(Detection(
-                        category="hook", severity="HIGH",
-                        name=f"Keyboard hook indicator found",
-                        details=f"Command line contains keyboard hook API reference: {indicator}",
-                        evidence=line.strip()[:200],
-                        remediation="Investigate the process using this API call. "
-                                   "Some legitimate software uses keyboard hooks.",
-                    ))
-                    break
-
-    except Exception as e:
+    procs = _windows_process_paths()
+    if not procs:
         detections.append(Detection(
-            category="hook", severity="INFO",
-            name="Hook detection limited",
-            details=f"Could not perform full hook detection: {e}",
-            evidence="N/A",
-            remediation="Run with admin privileges for full hook detection",
-        ))
+            category="hook", severity="INFO", name="Hook detection limited",
+            details="Could not enumerate process paths via PowerShell CIM",
+            evidence="N/A", remediation="Run from an elevated prompt"))
+        return detections
 
+    seen: Dict[str, Set[str]] = {}
+    windir = os.environ.get("WINDIR", r"C:\Windows").lower()
+    for p in procs:
+        path = p["path"]
+        if not path:
+            continue
+        key = path.lower()
+        if key.startswith(windir + "\\"):
+            continue  # OS binaries (explorer hooks hotkeys); judged by Defender, not names
+        if key not in seen:
+            seen[key] = pe_imports(path)
+        cap, ex, clip, stealth = _classify_imports(seen[key])
+        if not cap:
+            continue
+        base = os.path.basename(key).replace(".exe", "")
+        if base in WHITELIST_PROCESSES:
+            continue
+        odd_place = any(h in key for h in USER_WRITABLE_HINTS)
+        # HIGH needs all three classic keylogger traits: capture + a way to
+        # ship the data out + running from where installers don't put things.
+        if ex and odd_place:
+            sev = "HIGH"
+        elif odd_place or (ex and stealth):
+            sev = "MEDIUM"
+        else:
+            sev = "LOW"
+        detections.append(Detection(
+            category="hook", severity=sev,
+            name=f"Input-capture capable process: {p['name']} (PID {p['pid']})",
+            details=("Imports keystroke-capture APIs"
+                     + (" together with network APIs" if ex else "")
+                     + (" and runs from a user-writable location" if odd_place else "")),
+            evidence=f"{path} | capture={sorted(cap)} net={sorted(ex)[:4]} "
+                     f"clip/screen={sorted(clip)} stealth={sorted(stealth)}",
+            remediation="Verify the publisher (Get-AuthenticodeSignature) and why it "
+                        "needs input hooks. Many games, hotkey tools and remote-desktop "
+                        "apps are legitimate; unsigned binaries in AppData are not."))
+    return detections
+
+
+def _scan_linux_input() -> List[Detection]:
+    """Linux keyloggers read /dev/input/event* directly (needs root or the
+    'input' group) or hijack processes via LD_PRELOAD."""
+    detections: List[Detection] = []
+    benign = {"xorg", "xwayland", "gnome-shell", "kwin_wayland", "systemd-logind",
+              "libinput", "sway", "weston", "mutter", "acpid", "triggerhappy",
+              "upowerd", "thermald", "inputplug", "kded5", "kwin_x11"}
+    try:
+        pids = [d for d in os.listdir("/proc") if d.isdigit()]
+    except OSError:
+        pids = []
+    for pid in pids:
+        fd_dir = f"/proc/{pid}/fd"
+        try:
+            targets = {os.readlink(os.path.join(fd_dir, fd)) for fd in os.listdir(fd_dir)}
+            with open(f"/proc/{pid}/comm") as fh:
+                comm = fh.read().strip()
+        except OSError:
+            continue
+        inputs = sorted(t for t in targets if t.startswith("/dev/input/event"))
+        if inputs and comm.lower() not in benign:
+            try:
+                exe = os.readlink(f"/proc/{pid}/exe")
+            except OSError:
+                exe = "?"
+            detections.append(Detection(
+                category="hook", severity="HIGH" if exe.startswith(("/tmp", "/dev/shm", "/home"))
+                else "MEDIUM",
+                name=f"Process reading raw input devices: {comm} (PID {pid})",
+                details="Direct /dev/input access bypasses X11/Wayland and is the "
+                        "standard way Linux keyloggers capture keys.",
+                evidence=f"exe={exe} fds={inputs[:4]}",
+                remediation="Confirm this is your compositor/input daemon; otherwise kill "
+                            "it and check how it gained root or 'input' group access."))
+    try:
+        with open("/etc/ld.so.preload") as fh:
+            content = fh.read().strip()
+        if content:
+            detections.append(Detection(
+                category="hook", severity="HIGH", name="/etc/ld.so.preload is populated",
+                details="Libraries listed here load into every dynamically linked process; "
+                        "a common rootkit/keylogger injection point.",
+                evidence=content[:200],
+                remediation="Verify each library's package ownership (dpkg -S / rpm -qf)."))
+    except OSError:
+        pass
     return detections
 
 

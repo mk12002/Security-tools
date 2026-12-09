@@ -64,6 +64,9 @@ Limitations:
 from __future__ import annotations
 
 import argparse
+from urllib.parse import unquote
+import sys
+import math
 import json
 import re
 import ssl
@@ -90,6 +93,8 @@ class CookieInfo:
     httponly: bool
     samesite: str       # "Strict", "Lax", "None", or ""
     raw: str
+    partitioned: bool = False
+    source_url: str = ""
 
 
 @dataclass
@@ -107,29 +112,46 @@ class CookieFinding:
 _SSL_CTX = ssl.create_default_context()
 
 
-def get_cookies(url: str) -> List[CookieInfo]:
-    """Fetch a URL and extract individual Set-Cookie headers.
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: D401
+        return None
 
-    Why we use get_all(): a single get() may combine headers incorrectly.
-    We split carefully to handle Expires commas (e.g., "Thu, 01 Jan 2026").
+
+def get_cookies(url: str, max_hops: int = 8, cookie_header: str = "") -> List[CookieInfo]:
+    """Fetch a URL, following redirects MANUALLY so Set-Cookie headers on every
+    hop are captured. Why: login flows typically set the session cookie on a
+    302 response; v1 let urllib follow redirects and silently lost those headers.
     """
-    req = urllib.request.Request(url, method="GET")
-    req.add_header("User-Agent", "CookieSecAnalyzer/1.0")
-    opener = urllib.request.build_opener(urllib.request.HTTPSHandler(context=_SSL_CTX))
-
-    try:
-        resp = opener.open(req, timeout=10)
-    except urllib.error.HTTPError as e:
-        resp = e
-
-    # get_all returns each Set-Cookie as a separate string
-    raw_cookies = resp.headers.get_all("Set-Cookie") or []
-
+    opener = urllib.request.build_opener(urllib.request.HTTPSHandler(context=_SSL_CTX), _NoRedirect())
     cookies: List[CookieInfo] = []
-    for raw in raw_cookies:
-        cookies.append(_parse_one_cookie(raw))
-
+    for _ in range(max_hops):
+        req = urllib.request.Request(url, method="GET")
+        req.add_header("User-Agent", "CookieSecAnalyzer/2.0")
+        if cookie_header:
+            req.add_header("Cookie", cookie_header)
+        try:
+            resp = opener.open(req, timeout=10)
+        except urllib.error.HTTPError as e:
+            resp = e
+        for raw in resp.headers.get_all("Set-Cookie") or []:
+            c = _parse_one_cookie(raw)
+            c.source_url = url
+            cookies.append(c)
+        loc = resp.headers.get("Location")
+        if getattr(resp, "code", 200) in (301, 302, 303, 307, 308) and loc:
+            url = urllib.parse.urljoin(url, loc)
+            continue
+        break
     return cookies
+
+
+def shannon_bits(value: str) -> float:
+    """Total Shannon-entropy estimate (bits) of a cookie value."""
+    if not value:
+        return 0.0
+    freq = {ch: value.count(ch) for ch in set(value)}
+    h = -sum(c / len(value) * math.log2(c / len(value)) for c in freq.values())
+    return h * len(value)
 
 
 def _parse_one_cookie(raw: str) -> CookieInfo:
@@ -153,6 +175,7 @@ def _parse_one_cookie(raw: str) -> CookieInfo:
     secure = False
     httponly = False
     samesite = ""
+    partitioned = False
 
     for attr in parts[1:]:
         attr_lower = attr.lower().strip()
@@ -162,6 +185,8 @@ def _parse_one_cookie(raw: str) -> CookieInfo:
             httponly = True
         elif attr_lower.startswith("samesite="):
             samesite = attr.split("=", 1)[1].strip()
+        elif attr_lower == "partitioned":
+            partitioned = True
         elif attr_lower.startswith("domain="):
             domain = attr.split("=", 1)[1].strip()
         elif attr_lower.startswith("path="):
@@ -178,7 +203,7 @@ def _parse_one_cookie(raw: str) -> CookieInfo:
     return CookieInfo(
         name=name, value=value, domain=domain, path=path or "/",
         expires=expires, max_age_seconds=max_age, secure=secure,
-        httponly=httponly, samesite=samesite, raw=raw,
+        httponly=httponly, samesite=samesite, raw=raw, partitioned=partitioned,
     )
 
 
@@ -220,10 +245,34 @@ def analyze_cookie(cookie: CookieInfo, target_url: str) -> CookieFinding:
         risks.append("CSRF: cross-site requests will include this cookie (browser default varies)")
         remediation.append("Add SameSite=Lax or SameSite=Strict")
     elif ss == "none":
-        # SameSite=None explicitly allows cross-site  -- same risk as missing
+        # SameSite=None explicitly allows cross-site sending
         missing.append("SameSite (set to None)")
         risks.append("CSRF: SameSite=None explicitly allows cross-site sending")
         remediation.append("Change to SameSite=Lax unless cross-site use is intentional")
+        if not cookie.secure:
+            risks.append("SameSite=None without Secure is REJECTED by modern browsers (cookie silently dropped)")
+            remediation.append("Add Secure (required for SameSite=None)")
+        if not cookie.partitioned:
+            risks.append("Third-party cookies are being phased out/restricted; embedded use may break")
+            remediation.append("If this cookie is for an embedded widget, consider CHIPS: add Partitioned")
+    elif ss not in ("lax", "strict"):
+        risks.append(f"Invalid SameSite value '{cookie.samesite}' (treated as Lax by Chrome, ignored elsewhere)")
+    if cookie.partitioned and not cookie.secure:
+        risks.append("Partitioned (CHIPS) requires Secure; cookie will be rejected")
+        remediation.append("Add Secure to Partitioned cookies")
+
+    # --- Value analysis ---
+    if session_like and cookie.value and cookie.value not in ("deleted", '""'):
+        bits = shannon_bits(cookie.value)
+        if bits < 64:
+            risks.append(f"Low entropy value (~{bits:.0f} bits): session IDs need >= 64 bits (OWASP), ideally 128")
+            remediation.append("Generate session IDs with a CSPRNG (>= 128 bits)")
+    if re.fullmatch(r"eyJ[\w-]+\.[\w-]+\.[\w-]*", cookie.value or ""):
+        risks.append("Cookie holds a JWT: claims are readable by anyone with the cookie; analyse it with jwt-analysis")
+        if not cookie.httponly:
+            remediation.append("JWT session cookies must be HttpOnly")
+    if re.search(r"(?i)(user(name)?|email|role|admin|isadmin)=", unquote(cookie.value or "")):
+        risks.append("Value looks like client-side state (role/user); never trust it server-side")
 
     # --- Domain scope ---
     # Why: a cookie scoped to ".example.com" is readable by all subdomains,
@@ -328,12 +377,31 @@ def main() -> None:
     parser = argparse.ArgumentParser(
         description="Analyze cookie security attributes (Secure, HttpOnly, SameSite, scope, lifetime)",
     )
-    parser.add_argument("--url", required=True, help="Target URL")
+    parser.add_argument("--url", help="Target URL (redirect hops are followed and inspected)")
+    parser.add_argument("--raw", action="append",
+                        help="Analyse a raw Set-Cookie header value offline (repeatable)")
+    parser.add_argument("--raw-file", help="File with one Set-Cookie header value per line")
+    parser.add_argument("--cookie", default="", help="Cookie header to send (authenticated pages)")
     parser.add_argument("--output-json", help="Write JSON report to file")
 
     args = parser.parse_args()
+    if not (args.url or args.raw or args.raw_file):
+        parser.error("Provide --url, --raw or --raw-file")
 
-    cookies = get_cookies(args.url)
+    cookies = get_cookies(args.url, cookie_header=args.cookie) if args.url else []
+    raws = list(args.raw or [])
+    if args.raw_file:
+        with open(args.raw_file, encoding="utf-8") as fh:
+            raws += [ln.strip() for ln in fh if ln.strip()]
+    for raw in raws:
+        raw = re.sub(r"(?i)^set-cookie:\s*", "", raw)
+        cookies.append(_parse_one_cookie(raw))
+    args.url = args.url or "(offline)"
+
+    # Duplicate names across hops/paths: browsers send both; servers read whichever comes first
+    seen: dict = {}
+    for c in cookies:
+        seen.setdefault(c.name, set()).add((c.domain, c.path))
 
     if not cookies:
         print("=== Cookie Security Analyzer ===")
@@ -342,6 +410,9 @@ def main() -> None:
         return
 
     findings = [analyze_cookie(c, args.url) for c in cookies]
+    for f, c in zip(findings, cookies):
+        if len(seen.get(c.name, ())) > 1:
+            f.risks.append("Same cookie name set with different Domain/Path: shadowing / cookie-tossing confusion")
     print_report(cookies, findings, args.url)
 
     if args.output_json:
@@ -364,6 +435,7 @@ def main() -> None:
         with open(args.output_json, "w", encoding="utf-8") as f:
             json.dump(report, f, indent=2)
         print(f"  Report written to {args.output_json}")
+    sys.exit(1 if any(f.severity == "HIGH" for f in findings) else 0)
 
 
 if __name__ == "__main__":

@@ -29,7 +29,9 @@ Usage:
 
 Limitations:
   - Log format parsing is regex-based; custom formats may need tuning
-  - Cannot detect slow/distributed brute-force below threshold
+  - Slow scans spread beyond --window, or distributed across many /24s
+    (residential proxy pools), stay below every threshold
+  - User-agents are spoofable; the UA signal only catches lazy tooling
   - Post-attack analysis only (not real-time blocking)
   - Does not integrate with WAF for auto-blocking
   - Large log files may consume significant memory
@@ -39,6 +41,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import ipaddress
 import json
 import os
 import random
@@ -46,7 +49,7 @@ import re
 import time
 from collections import defaultdict, Counter
 from dataclasses import dataclass, asdict, field
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Dict, List, Optional, Set, Tuple
 
 
@@ -140,6 +143,8 @@ def parse_log_line(line: str) -> Optional[LogEntry]:
     for fmt in TIMESTAMP_FORMATS:
         try:
             ts = datetime.strptime(ts_str, fmt)
+            if ts.tzinfo is not None:
+                ts = ts.astimezone(timezone.utc).replace(tzinfo=None)
             break
         except (ValueError, TypeError):
             continue
@@ -167,14 +172,27 @@ def parse_log_line(line: str) -> Optional[LogEntry]:
 
 
 def parse_logfile(filepath: str) -> List[LogEntry]:
-    """Parse an entire log file."""
+    """Parse an entire log file (see parse_logfile_counted for parse rate)."""
+    return parse_logfile_counted(filepath)[0]
+
+
+def parse_logfile_counted(filepath: str) -> Tuple[List[LogEntry], int]:
+    """Parse a log file and return (entries, non-empty line count).
+
+    Why the count: a low parse rate means the log format drifted and the
+    detector is silently blind - that must be visible in the report.
+    """
     entries = []
+    total = 0
     with open(filepath, 'r', encoding='utf-8', errors='ignore') as f:
         for line in f:
+            if not line.strip():
+                continue
+            total += 1
             entry = parse_log_line(line)
             if entry:
                 entries.append(entry)
-    return entries
+    return entries, total
 
 
 # ---------------------------------------------------------------------------
@@ -183,119 +201,165 @@ def parse_logfile(filepath: str) -> List[LogEntry]:
 
 # Known directory brute-force tools user-agents
 SCANNER_USER_AGENTS = {
-    "gobuster", "dirbuster", "feroxbuster", "dirb", "wfuzz",
-    "ffuf", "nikto", "skipfish", "burp", "zap", "sqlmap",
-    "nmap", "masscan", "wget", "curl", "python-requests",
-    "httpclient", "go-http-client", "ruby", "perl",
+    "gobuster", "dirbuster", "feroxbuster", "dirb", "wfuzz", "ffuf", "dirsearch",
+    "nikto", "skipfish", "burp", "zap", "sqlmap", "nuclei", "katana", "httpx",
+    "nmap", "masscan", "wget", "curl", "python-requests", "python-httpx", "aiohttp",
+    "httpclient", "go-http-client", "ruby", "perl", "libwww", "scrapy",
 }
 
-# Sensitive paths that indicate targeted enumeration
+# Sensitive paths that indicate targeted enumeration. Why these were pruned:
+# robots.txt, sitemap.xml, /.well-known, /health and /login are fetched by
+# every crawler, browser and load balancer; counting them produced alerts
+# for Googlebot.
 SENSITIVE_PATHS = {
-    "/.env", "/.git", "/.git/config", "/.gitignore",
-    "/wp-admin", "/wp-login.php", "/wp-content",
-    "/admin", "/administrator", "/login", "/dashboard",
-    "/phpmyadmin", "/pma", "/mysql", "/db",
-    "/.htaccess", "/.htpasswd", "/server-status", "/server-info",
-    "/backup", "/backup.sql", "/backup.zip", "/dump.sql",
-    "/config.php", "/config.yml", "/config.json", "/settings.py",
-    "/api/v1", "/api/v2", "/swagger", "/docs",
-    "/robots.txt", "/sitemap.xml", "/.well-known",
-    "/shell.php", "/cmd.php", "/c99.php", "/r57.php",
-    "/test", "/debug", "/trace", "/health",
+    "/.env", "/.git", "/.svn", "/.hg", "/.ds_store", "/.aws", "/.ssh", "/.docker",
+    "/.htaccess", "/.htpasswd", "/.npmrc", "/.vscode", "/.idea",
+    "/wp-admin", "/wp-login.php", "/wp-config.php", "/xmlrpc.php",
+    "/administrator", "/admin", "/phpmyadmin", "/pma", "/adminer.php",
+    "/server-status", "/server-info", "/actuator", "/jolokia", "/console",
+    "/backup", "/backup.sql", "/backup.zip", "/dump.sql", "/db.sql", "/database.sql",
+    "/config.php", "/config.yml", "/config.json", "/settings.py", "/web.config",
+    "/application.properties", "/appsettings.json", "/docker-compose.yml",
+    "/swagger", "/swagger-ui", "/api-docs", "/v2/api-docs", "/graphql", "/graphiql",
+    "/shell.php", "/cmd.php", "/c99.php", "/r57.php", "/wso.php",
+    "/debug", "/trace", "/_profiler", "/telescope", "/elmah.axd", "/vendor/phpunit",
+    "/cgi-bin", "/.terraform", "/terraform.tfstate", "/id_rsa",
 }
+# Content found under these paths is a breach, not just recon.
+SECRET_PATHS = ("/.env", "/.git/config", "/.git/head", "/.aws/credentials", "/id_rsa",
+                "/terraform.tfstate", "/backup.sql", "/dump.sql", "/db.sql",
+                "/database.sql", "/wp-config.php.bak", "/.htpasswd", "/.npmrc",
+                "/actuator/env", "/actuator/heapdump", "/appsettings.json",
+                "/docker-compose.yml", "/.ssh/")
+
+
+def _norm_path(path: str) -> str:
+    """Lower-cased, percent-decoded path without query string."""
+    from urllib.parse import unquote
+    return unquote(path.split("?", 1)[0]).lower()
+
+
+def _is_sensitive(path: str) -> bool:
+    # Why segment-aware matching: prefix matching on "/test" used to flag
+    # "/testimonials" and "/admin" flagged "/administration-guide.html".
+    p = _norm_path(path)
+    for sp in SENSITIVE_PATHS:
+        if p == sp or p.startswith(sp + "/") or p.startswith(sp + ".") or \
+                (sp.endswith((".php", ".sql", ".zip", ".json", ".yml", ".py", ".config",
+                              ".axd", ".properties")) and p == sp):
+            return True
+    return False
+
+
+def _max_in_window(times: List[datetime], window: timedelta) -> int:
+    """Largest number of events inside any sliding window (two pointers)."""
+    times = sorted(times)
+    best = lo = 0
+    for hi in range(len(times)):
+        while times[hi] - times[lo] > window:
+            lo += 1
+        best = max(best, hi - lo + 1)
+    return best
+
+
+def _subnet(ip: str) -> str:
+    try:
+        addr = ipaddress.ip_address(ip)
+    except ValueError:
+        return ip
+    prefix = 24 if addr.version == 4 else 64
+    return str(ipaddress.ip_network(f"{ip}/{prefix}", strict=False))
 
 
 def detect_bruteforce(entries: List[LogEntry],
                        threshold: int = 50,
-                       window_seconds: int = 60) -> DetectorResult:
+                       window_seconds: int = 60,
+                       logfile: str = "",
+                       total_lines: Optional[int] = None) -> DetectorResult:
     """
     Analyze log entries for directory brute-force patterns.
 
     Detection signals:
-    1. High volume of 404/403 from single IP
-    2. Known scanner user-agents
-    3. Targeting sensitive paths
-    4. High request rate
-    5. Sequential/alphabetical path patterns
+    1. Error (404/403/401) burst from one IP inside --window seconds
+    2. Known scanner user-agents (any request, not just the first)
+    3. Targeting sensitive paths (segment-aware)
+    4. Sensitive paths that answered 200 with content -> probable exposure
+    5. Distributed scanning: a /24 (or IPv6 /64) collectively over threshold
+       while no single member is (rotating-proxy / botnet enumeration)
     """
     detections: List[AttackDetection] = []
+    window = timedelta(seconds=window_seconds)
+    error_codes = (404, 403, 401)
 
-    # Group entries by IP
     by_ip: Dict[str, List[LogEntry]] = defaultdict(list)
     for entry in entries:
         by_ip[entry.ip].append(entry)
 
-    # Track statistics
     total_404 = sum(1 for e in entries if e.status == 404)
     total_403 = sum(1 for e in entries if e.status == 403)
+    flagged_ips: Set[str] = set()
 
-    # Per-IP analysis
     for ip, ip_entries in by_ip.items():
-        error_entries = [e for e in ip_entries if e.status in (404, 403)]
+        error_entries = [e for e in ip_entries if e.status in error_codes]
         error_count = len(error_entries)
+        timed = [e.timestamp for e in error_entries if e.timestamp]
+        # Why windowed: 50 404s over a month is broken links; 50 in a minute
+        # is a wordlist. Without timestamps we fall back to the total.
+        burst = _max_in_window(timed, window) if timed else error_count
 
-        # Signal 1: High volume of 404/403
-        if error_count >= threshold:
+        if burst >= threshold:
+            flagged_ips.add(ip)
             unique_paths = len(set(e.path for e in error_entries))
-
-            # Calculate request rate
-            if ip_entries[0].timestamp and ip_entries[-1].timestamp:
-                duration = (ip_entries[-1].timestamp - ip_entries[0].timestamp).total_seconds()
-                rate = error_count / max(duration, 1) * 60  # per minute
+            if len(timed) >= 2:
+                duration = (max(timed) - min(timed)).total_seconds()
+                rate = error_count / max(duration, 1) * 60
             else:
-                duration = 0
-                rate = 0
-
-            severity = "CRITICAL" if error_count > threshold * 5 else \
-                       "HIGH" if error_count > threshold * 2 else "MEDIUM"
-
+                duration, rate = 0, 0
+            severity = "CRITICAL" if burst > threshold * 5 else \
+                       "HIGH" if burst > threshold * 2 else "MEDIUM"
             detections.append(AttackDetection(
                 severity=severity,
                 attack_type="Directory Brute Force",
                 source_ip=ip,
-                description=f"{error_count} error responses ({unique_paths} unique paths) "
-                           f"from {ip}",
+                description=f"{burst} error responses within {window_seconds}s "
+                            f"({error_count} total, {unique_paths} unique paths) from {ip}",
                 evidence={
+                    "max_errors_in_window": burst,
                     "error_count": error_count,
                     "unique_paths": unique_paths,
                     "request_rate_per_min": round(rate, 1),
                     "duration_seconds": round(duration, 1),
-                    "status_breakdown": {
-                        "404": sum(1 for e in error_entries if e.status == 404),
-                        "403": sum(1 for e in error_entries if e.status == 403),
-                    },
+                    "status_breakdown": dict(Counter(e.status for e in error_entries)),
                     "sample_paths": [e.path for e in error_entries[:10]],
+                    "mitre_attack": "T1595.003",
                 },
-                recommendation=f"Block IP {ip} at the firewall/WAF level. "
-                              f"Investigate if any sensitive paths were discovered.",
+                recommendation=f"Block or rate-limit {ip} at the WAF/CDN. "
+                               f"Check whether any probed path returned 200.",
             ))
 
-        # Signal 2: Scanner user-agent
-        for entry in ip_entries:
-            ua_lower = entry.user_agent.lower()
-            for scanner in SCANNER_USER_AGENTS:
-                if scanner in ua_lower:
-                    detections.append(AttackDetection(
-                        severity="HIGH",
-                        attack_type="Scanner Detected",
-                        source_ip=ip,
-                        description=f"Known scanning tool detected: {scanner}",
-                        evidence={
-                            "user_agent": entry.user_agent,
-                            "scanner_tool": scanner,
-                            "total_requests": len(ip_entries),
-                        },
-                        recommendation=f"Block IP {ip} and the scanner user-agent. "
-                                      f"Review all requests from this IP.",
-                    ))
-                    break
-            break  # Only check first entry per IP for UA
+        # Signal 2: scanner UA on *any* request (tools are often switched
+        # mid-session, and the first request may be a browser-like probe).
+        uas = Counter(e.user_agent for e in ip_entries if e.user_agent)
+        for ua, n in uas.most_common():
+            hit = next((s for s in SCANNER_USER_AGENTS if s in ua.lower()), None)
+            if hit:
+                detections.append(AttackDetection(
+                    severity="HIGH" if hit not in ("curl", "wget", "python-requests",
+                                                   "go-http-client", "ruby", "perl")
+                    else "MEDIUM",
+                    attack_type="Scanner Detected",
+                    source_ip=ip,
+                    description=f"Known scanning tool/client detected: {hit}",
+                    evidence={"user_agent": ua, "scanner_tool": hit,
+                              "requests_with_ua": n, "total_requests": len(ip_entries)},
+                    recommendation=f"Review all requests from {ip}; UAs are trivially "
+                                   f"spoofed, so absence of this signal proves nothing.",
+                ))
+                break
 
-        # Signal 3: Targeting sensitive paths
-        sensitive_hits = [
-            e for e in ip_entries
-            if any(e.path.lower().startswith(sp) for sp in SENSITIVE_PATHS)
-        ]
+        # Signal 3 + 4: sensitive paths
+        sensitive_hits = [e for e in ip_entries if _is_sensitive(e.path)]
+        exposed = [e for e in sensitive_hits if e.status == 200 and e.size > 0]
         if len(sensitive_hits) >= 3:
             detections.append(AttackDetection(
                 severity="HIGH",
@@ -304,17 +368,48 @@ def detect_bruteforce(entries: List[LogEntry],
                 description=f"{len(sensitive_hits)} requests targeting sensitive paths from {ip}",
                 evidence={
                     "sensitive_path_count": len(sensitive_hits),
-                    "paths_targeted": list(set(e.path for e in sensitive_hits))[:15],
-                    "found_accessible": [
-                        e.path for e in sensitive_hits
-                        if e.status in (200, 301, 302)
-                    ],
+                    "paths_targeted": sorted(set(e.path for e in sensitive_hits))[:15],
+                    "found_accessible": sorted(set(e.path for e in exposed)),
                 },
-                recommendation="Ensure sensitive paths are not publicly accessible. "
-                              "Return 404 instead of 403 to avoid information leakage.",
+                recommendation="Ensure sensitive paths are not publicly accessible.",
+            ))
+        secret_hits = [e for e in exposed if any(_norm_path(e.path).startswith(s)
+                                                 for s in SECRET_PATHS)]
+        if secret_hits:
+            detections.append(AttackDetection(
+                severity="CRITICAL",
+                attack_type="Probable Sensitive File Exposure",
+                source_ip=ip,
+                description=f"{ip} received HTTP 200 with content for "
+                            f"{len(secret_hits)} secret-bearing path(s)",
+                evidence={"paths": [f"{e.path} ({e.size} bytes)" for e in secret_hits][:10]},
+                recommendation="Treat as a breach: remove the file, rotate every credential "
+                               "it contained, and review what else this IP fetched.",
             ))
 
-    # Deduplicate detections by IP + type
+    # Signal 5: distributed enumeration by subnet
+    by_net: Dict[str, List[LogEntry]] = defaultdict(list)
+    for ip, ip_entries in by_ip.items():
+        if ip not in flagged_ips:
+            by_net[_subnet(ip)].extend(e for e in ip_entries if e.status in error_codes)
+    for net, errs in by_net.items():
+        members = {e.ip for e in errs}
+        if len(members) < 3:
+            continue
+        timed = [e.timestamp for e in errs if e.timestamp]
+        burst = _max_in_window(timed, window) if timed else len(errs)
+        if burst >= threshold:
+            detections.append(AttackDetection(
+                severity="HIGH",
+                attack_type="Distributed Directory Brute Force",
+                source_ip=net,
+                description=f"{len(members)} hosts in {net} produced {burst} errors within "
+                            f"{window_seconds}s while each stayed under the per-IP threshold",
+                evidence={"members": sorted(members)[:20], "max_errors_in_window": burst,
+                          "unique_paths": len({e.path for e in errs})},
+                recommendation=f"Rate-limit by subnet/ASN or JA4 fingerprint, not per IP.",
+            ))
+
     seen = set()
     unique_detections = []
     for d in detections:
@@ -323,14 +418,13 @@ def detect_bruteforce(entries: List[LogEntry],
             seen.add(key)
             unique_detections.append(d)
 
-    # Build summary
     top_attackers = []
     for ip, ip_entries in sorted(
         by_ip.items(),
-        key=lambda x: sum(1 for e in x[1] if e.status in (404, 403)),
+        key=lambda x: sum(1 for e in x[1] if e.status in error_codes),
         reverse=True,
     )[:10]:
-        errors = sum(1 for e in ip_entries if e.status in (404, 403))
+        errors = sum(1 for e in ip_entries if e.status in error_codes)
         if errors > 0:
             top_attackers.append({
                 "ip": ip,
@@ -339,14 +433,9 @@ def detect_bruteforce(entries: List[LogEntry],
                 "unique_paths": len(set(e.path for e in ip_entries)),
             })
 
-    # Most targeted paths
-    path_counter = Counter(e.path for e in entries if e.status in (404, 403))
-    targeted_paths = [
-        {"path": path, "hit_count": count}
-        for path, count in path_counter.most_common(20)
-    ]
+    path_counter = Counter(e.path for e in entries if e.status in error_codes)
+    targeted_paths = [{"path": p, "hit_count": c} for p, c in path_counter.most_common(20)]
 
-    # Time span
     time_span = None
     timestamped = [e for e in entries if e.timestamp]
     if timestamped:
@@ -354,11 +443,12 @@ def detect_bruteforce(entries: List[LogEntry],
         last = max(e.timestamp for e in timestamped)
         time_span = f"{first.isoformat()} -> {last.isoformat()}"
 
+    total = total_lines if total_lines is not None else len(entries)
     return DetectorResult(
-        logfile=os.path.basename(""),
-        total_entries=len(entries),
+        logfile=logfile,
+        total_entries=total,
         parsed_entries=len(entries),
-        parse_rate=100.0,
+        parse_rate=round(len(entries) / max(total, 1) * 100, 1),
         time_span=time_span,
         detections=unique_detections,
         summary={
@@ -366,7 +456,7 @@ def detect_bruteforce(entries: List[LogEntry],
             "total_404": total_404,
             "total_403": total_403,
             "detection_count": len(unique_detections),
-            "severity_breakdown": Counter(d.severity for d in unique_detections),
+            "severity_breakdown": dict(Counter(d.severity for d in unique_detections)),
         },
         top_attackers=top_attackers,
         targeted_paths=targeted_paths,
@@ -482,7 +572,7 @@ def print_report(result: DetectorResult) -> None:
     if result.top_attackers:
         print("  Top Suspicious IPs:")
         print(f"    {'IP':<20} {'Requests':<12} {'Errors':<10} {'Unique Paths'}")
-        print(f"    {'─'*20} {'─'*12} {'─'*10} {'─'*12}")
+        print(f"    {'-'*20} {'-'*12} {'-'*10} {'-'*12}")
         for a in result.top_attackers[:5]:
             print(f"    {a['ip']:<20} {a['total_requests']:<12} "
                   f"{a['error_responses']:<10} {a['unique_paths']}")
@@ -534,14 +624,14 @@ def main() -> None:
         return
 
     print(f"  Parsing {args.logfile}...")
-    entries = parse_logfile(args.logfile)
+    entries, total_lines = parse_logfile_counted(args.logfile)
 
     if not entries:
         print("  No entries parsed. Check log format.")
         return
 
-    result = detect_bruteforce(entries, args.threshold, args.window)
-    result.logfile = args.logfile
+    result = detect_bruteforce(entries, args.threshold, args.window,
+                               logfile=args.logfile, total_lines=total_lines)
     print_report(result)
 
     if args.output_csv and result.detections:

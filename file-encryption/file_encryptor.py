@@ -1,77 +1,88 @@
 """
-File Encryption & Decryption Tool (AES-256 + Fernet)
+File Encryption & Decryption Tool (v2: streaming authenticated encryption)
 ======================================================
-A comprehensive CLI tool for encrypting and decrypting files using
-industry-standard symmetric encryption algorithms.
+Encrypts files of any size with a modern, misuse-resistant design and still
+decrypts files produced by v1 of this tool.
 
 Why this tool exists (security reasoning):
-  Data at rest must be encrypted to protect against unauthorized access.
-  AES-256 is the gold standard for symmetric encryption, used by governments
-  and enterprises worldwide. Fernet (built on AES-128-CBC + HMAC) provides
-  authenticated encryption with a simpler API. Understanding key derivation,
-  IV/nonce handling, and authenticated encryption is fundamental to any
-  security engineer role.
+  "Encrypt a file with a password" hides many sharp edges: weak/fast KDFs,
+  reusing one key for encryption and MAC, unauthenticated headers, loading
+  whole files into memory, releasing plaintext before it is authenticated,
+  and chunked formats that let an attacker drop, reorder or truncate chunks.
+  v2 follows the approach of age / libsodium secretstream / Tink's
+  streaming AEAD (the "STREAM" construction, Hoang-Reyhanitabar-Rogaway-Vizar 2015).
 
-Features:
-  - AES-256-CBC encryption/decryption with PKCS7 padding
-  - Fernet (AES-128-CBC + HMAC-SHA256) authenticated encryption
-  - Password-derived keys using PBKDF2-HMAC-SHA256 (100,000 iterations)
-  - Random key generation
-  - Progress indicator for large files
-  - Secure salt storage in encrypted file header
-  - File integrity verification (HMAC for AES, built-in for Fernet)
+Design (format "STENC v2"):
+  - KDF: scrypt (N=2^17, r=8, p=1 -- OWASP) from a password, or a 256-bit raw
+    key file. HKDF-SHA256 then derives independent encryption and MAC keys.
+  - Cipher: AES-256-GCM when the `cryptography` package is installed,
+    otherwise pure-Python AES-256-CTR + HMAC-SHA256 (encrypt-then-MAC).
+  - STREAM: 64 KiB chunks; nonce = 7-byte random prefix || 32-bit counter ||
+    last-chunk flag. Reordering, duplication and truncation all fail auth.
+  - The entire header is authenticated data on every chunk (v1 left the magic
+    and format fields unauthenticated).
+  - Decryption writes to a temp file and only renames it into place after the
+    final chunk verifies; on any failure the partial output is deleted.
 
 Usage:
-  python file_encryptor.py --mode encrypt --algorithm aes256 --file secret.txt --password "MyP@ss"
-  python file_encryptor.py --mode decrypt --algorithm aes256 --file secret.txt.enc --password "MyP@ss"
-  python file_encryptor.py --mode encrypt --algorithm fernet --file data.pdf --password "MyP@ss"
-  python file_encryptor.py --mode decrypt --algorithm fernet --file data.pdf.enc --password "MyP@ss"
-  python file_encryptor.py --mode genkey --algorithm aes256
-  python file_encryptor.py --mode genkey --algorithm fernet
-
-File format (AES-256):
-  [8-byte magic "AES256v1"] [16-byte salt] [16-byte IV] [32-byte HMAC] [encrypted data]
-
-File format (Fernet):
-  [8-byte magic "FERNET01"] [16-byte salt] [Fernet token bytes]
+  python file_encryptor.py --mode encrypt --file secret.pdf           (prompts for password)
+  python file_encryptor.py --mode decrypt --file secret.pdf.enc
+  python file_encryptor.py --mode genkey  --keyfile my.key             (256-bit random key, 0600)
+  python file_encryptor.py --mode encrypt --file db.sqlite --keyfile my.key
+  python file_encryptor.py --mode info    --file secret.pdf.enc
+  FILE_ENC_PASSWORD=... python file_encryptor.py --mode encrypt --file x   (non-interactive)
 
 Limitations:
-  - AES-CBC mode is not authenticated by default; we add HMAC separately
-  - Fernet has a 2GB file size limit (entire file loaded into memory)
-  - No folder encryption (process files individually)
-  - Key file storage is plaintext  -- protect key files with OS permissions
-  - PBKDF2 is adequate but Argon2 would be preferred for new systems
+  - The pure-Python AES fallback is slow (~0.2-0.5 MB/s) and NOT constant-time;
+    install `cryptography` for speed and side-channel resistance.
+  - Files encrypted with the GCM backend need `cryptography` to decrypt.
+  - Password-based encryption is only as strong as the password; prefer
+    `--keyfile` or a 5+ word passphrase.
+  - No public-key recipients, no file-name encryption, no secure deletion of
+    the original (SSDs make reliable overwrite impossible anyway -- use
+    full-disk encryption for that threat).
+  - For real-world use prefer audited tools: age, GnuPG, or 7-Zip AES-256.
 """
 
 from __future__ import annotations
 
 import argparse
+import getpass
 import hashlib
 import hmac
 import json
 import os
+import secrets
 import struct
 import sys
 import time
-from dataclasses import dataclass, asdict
-from typing import Optional, Tuple
+from dataclasses import asdict, dataclass
+from typing import BinaryIO, Iterator, Optional, Tuple
+
+try:  # optional fast, constant-time backend
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM  # type: ignore
+except ImportError:  # pragma: no cover
+    AESGCM = None
 
 # ---------------------------------------------------------------------------
 # Constants
 # ---------------------------------------------------------------------------
-AES_MAGIC = b"AES256v1"
-FERNET_MAGIC = b"FERNET01"
-PBKDF2_ITERATIONS = 100_000
-AES_KEY_SIZE = 32  # 256 bits
-AES_BLOCK_SIZE = 16  # 128 bits
+MAGIC_V2 = b"STENC\x00v2"
+AES_MAGIC_V1 = b"AES256v1"
+FERNET_MAGIC_V1 = b"FERNET01"
+KDF_SCRYPT, KDF_RAWKEY = 1, 2
+CIPHER_GCM, CIPHER_CTR_HMAC = 1, 2
+CIPHER_NAMES = {CIPHER_GCM: "AES-256-GCM", CIPHER_CTR_HMAC: "AES-256-CTR+HMAC-SHA256"}
+SCRYPT_LN, SCRYPT_R, SCRYPT_P = 17, 8, 1
+CHUNK = 64 * 1024
+HEADER_LEN = 8 + 1 + 3 + 16 + 1 + 7 + 4
+V1_PBKDF2_ITERATIONS = 100_000
 SALT_SIZE = 16
 IV_SIZE = 16
-HMAC_SIZE = 32  # SHA-256 HMAC
+AES_BLOCK_SIZE = 16
+HMAC_SIZE = 32
 
 
-# ---------------------------------------------------------------------------
-# Data model
-# ---------------------------------------------------------------------------
 @dataclass
 class EncryptionResult:
     mode: str
@@ -82,7 +93,6 @@ class EncryptionResult:
     elapsed_ms: float
     success: bool
     message: str
-    key_hex: Optional[str] = None  # only for genkey mode
 
 
 # ---------------------------------------------------------------------------
@@ -334,382 +344,343 @@ def aes256_cbc_decrypt(ciphertext: bytes, key: bytes, iv: bytes) -> bytes:
 # Key derivation
 # ---------------------------------------------------------------------------
 
-def derive_key(password: str, salt: bytes, key_size: int = 32) -> bytes:
-    """
-    Derive encryption key from password using PBKDF2-HMAC-SHA256.
-    Why PBKDF2: Slows down brute-force attacks on the password by requiring
-    many hash iterations. 100,000 iterations is OWASP minimum recommendation.
-    """
-    return hashlib.pbkdf2_hmac(
-        'sha256',
-        password.encode('utf-8'),
-        salt,
-        PBKDF2_ITERATIONS,
-        dklen=key_size,
-    )
 
-
-def compute_hmac(key: bytes, data: bytes) -> bytes:
-    """Compute HMAC-SHA256 for integrity verification."""
-    return hmac.new(key, data, hashlib.sha256).digest()
+def aes256_ctr_xor(data: bytes, round_keys: list, iv16: bytes) -> bytes:
+    """AES-CTR: keystream = E(K, IV + i). The low 32 bits of the IV are the block counter."""
+    prefix, start = iv16[:12], struct.unpack(">I", iv16[12:])[0]
+    out = bytearray(len(data))
+    for i in range(0, len(data), 16):
+        ks = aes256_encrypt_block(prefix + struct.pack(">I", (start + i // 16) & 0xFFFFFFFF), round_keys)
+        blk = data[i:i + 16]
+        out[i:i + len(blk)] = bytes(a ^ b for a, b in zip(blk, ks))
+    return bytes(out)
 
 
 # ---------------------------------------------------------------------------
-# File encryption/decryption (AES-256)
+# Key derivation
 # ---------------------------------------------------------------------------
+def hkdf_sha256(ikm: bytes, salt: bytes, info: bytes, length: int = 32) -> bytes:
+    """RFC 5869. Why: one master secret -> independent keys per purpose."""
+    prk = hmac.new(salt, ikm, hashlib.sha256).digest()
+    okm, t, i = b"", b"", 1
+    while len(okm) < length:
+        t = hmac.new(prk, t + info + bytes([i]), hashlib.sha256).digest()
+        okm += t
+        i += 1
+    return okm[:length]
 
-def encrypt_file_aes256(input_path: str, output_path: str, password: str) -> EncryptionResult:
-    """
-    Encrypt file with AES-256-CBC + HMAC-SHA256 integrity.
-    File format: [magic][salt][iv][hmac][ciphertext]
-    """
-    start = time.perf_counter()
 
+def derive_master(kdf: int, salt: bytes, ln: int, r: int, p: int,
+                  password: Optional[str], keyfile_key: Optional[bytes]) -> bytes:
+    if kdf == KDF_RAWKEY:
+        if keyfile_key is None:
+            raise ValueError("File was encrypted with a key file; pass --keyfile")
+        return keyfile_key
+    if password is None:
+        raise ValueError("Password required")
+    if ln > 22 or r > 32 or p > 16:
+        # Why: a hostile header could otherwise demand gigabytes of RAM / hours of CPU.
+        raise ValueError("Refusing absurd scrypt parameters in header")
+    return hashlib.scrypt(password.encode("utf-8"), salt=salt, n=1 << ln, r=r, p=p,
+                          maxmem=(128 * r * (1 << ln)) + 64 * 1024 * 1024, dklen=32)
+
+
+def subkeys(master: bytes, salt: bytes) -> Tuple[bytes, bytes]:
+    return (hkdf_sha256(master, salt, b"stenc-v2 encryption"),
+            hkdf_sha256(master, salt, b"stenc-v2 authentication"))
+
+
+# ---------------------------------------------------------------------------
+# STENC v2 format
+# ---------------------------------------------------------------------------
+def build_header(kdf: int, salt: bytes, cipher: int, prefix: bytes) -> bytes:
+    return (MAGIC_V2 + bytes([kdf, SCRYPT_LN, SCRYPT_R, SCRYPT_P]) + salt + bytes([cipher])
+            + prefix + struct.pack(">I", CHUNK))
+
+
+def parse_header(h: bytes) -> dict:
+    if len(h) != HEADER_LEN or h[:8] != MAGIC_V2:
+        raise ValueError("Not a STENC v2 file")
+    return {"kdf": h[8], "ln": h[9], "r": h[10], "p": h[11], "salt": h[12:28],
+            "cipher": h[28], "prefix": h[29:36], "chunk": struct.unpack(">I", h[36:40])[0]}
+
+
+class ChunkCipher:
+    def __init__(self, cipher: int, enc_key: bytes, mac_key: bytes, header: bytes, prefix: bytes):
+        self.cipher, self.header, self.prefix = cipher, header, prefix
+        self.mac_key = mac_key
+        if cipher == CIPHER_GCM:
+            if AESGCM is None:
+                raise ValueError("File uses AES-256-GCM; install `cryptography` to decrypt it")
+            self.gcm = AESGCM(enc_key)
+            self.tag_len = 16
+        elif cipher == CIPHER_CTR_HMAC:
+            self.rk = _key_expansion(enc_key)
+            self.tag_len = 32
+        else:
+            raise ValueError(f"Unknown cipher id {cipher}")
+
+    def nonce(self, idx: int, last: bool) -> bytes:
+        if idx >= 2 ** 32:
+            raise ValueError("File too large for one nonce prefix")
+        return self.prefix + struct.pack(">I", idx) + (b"\x01" if last else b"\x00")
+
+    def seal(self, idx: int, last: bool, pt: bytes) -> bytes:
+        n = self.nonce(idx, last)
+        if self.cipher == CIPHER_GCM:
+            return self.gcm.encrypt(n, pt, self.header)
+        ct = aes256_ctr_xor(pt, self.rk, n + b"\x00\x00\x00\x00")
+        return ct + hmac.new(self.mac_key, self.header + n + ct, hashlib.sha256).digest()
+
+    def open(self, idx: int, last: bool, blob: bytes) -> bytes:
+        n = self.nonce(idx, last)
+        if self.cipher == CIPHER_GCM:
+            try:
+                return self.gcm.decrypt(n, blob, self.header)
+            except Exception:
+                raise ValueError("Authentication failed (wrong key/password, or file modified/truncated)")
+        ct, tag = blob[:-32], blob[-32:]
+        if len(blob) < 32 or not hmac.compare_digest(
+                tag, hmac.new(self.mac_key, self.header + n + ct, hashlib.sha256).digest()):
+            raise ValueError("Authentication failed (wrong key/password, or file modified/truncated)")
+        return aes256_ctr_xor(ct, self.rk, n + b"\x00\x00\x00\x00")
+
+
+def _chunks_with_last(f: BinaryIO, size: int) -> Iterator[Tuple[bytes, bool]]:
+    """Yield (chunk, is_last) using one-chunk lookahead. Always yields at least one chunk."""
+    cur = f.read(size)
+    while True:
+        nxt = f.read(size)
+        if not nxt:
+            yield cur, True
+            return
+        yield cur, False
+        cur = nxt
+
+
+def encrypt_stream(src: BinaryIO, dst: BinaryIO, password: Optional[str], key: Optional[bytes],
+                   cipher: int) -> int:
+    salt, prefix = secrets.token_bytes(16), secrets.token_bytes(7)
+    kdf = KDF_RAWKEY if key is not None else KDF_SCRYPT
+    header = build_header(kdf, salt, cipher, prefix)
+    enc_key, mac_key = subkeys(derive_master(kdf, salt, SCRYPT_LN, SCRYPT_R, SCRYPT_P, password, key), salt)
+    cc = ChunkCipher(cipher, enc_key, mac_key, header, prefix)
+    dst.write(header)
+    total = 0
+    for i, (chunk, last) in enumerate(_chunks_with_last(src, CHUNK)):
+        dst.write(cc.seal(i, last, chunk))
+        total += len(chunk)
+    return total
+
+
+def decrypt_stream(src: BinaryIO, dst: BinaryIO, password: Optional[str], key: Optional[bytes]) -> int:
+    header = src.read(HEADER_LEN)
+    h = parse_header(header)
+    enc_key, mac_key = subkeys(derive_master(h["kdf"], h["salt"], h["ln"], h["r"], h["p"], password, key),
+                               h["salt"])
+    cc = ChunkCipher(h["cipher"], enc_key, mac_key, header, h["prefix"])
+    total = 0
+    for i, (blob, last) in enumerate(_chunks_with_last(src, h["chunk"] + cc.tag_len)):
+        pt = cc.open(i, last, blob)
+        dst.write(pt)
+        total += len(pt)
+    return total
+
+
+# ---------------------------------------------------------------------------
+# Legacy v1 decryption (read-only; v1 is no longer produced)
+# ---------------------------------------------------------------------------
+def _v1_key(password: str, salt: bytes) -> bytes:
+    return hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, V1_PBKDF2_ITERATIONS, 32)
+
+
+def decrypt_v1(data: bytes, password: str) -> bytes:
+    if data.startswith(AES_MAGIC_V1):
+        o = len(AES_MAGIC_V1)
+        salt, iv, mac, ct = data[o:o + 16], data[o + 16:o + 32], data[o + 32:o + 64], data[o + 64:]
+        exp = hmac.new(_v1_key(password + "_hmac", salt), salt + iv + ct, hashlib.sha256).digest()
+        if not hmac.compare_digest(mac, exp):
+            raise ValueError("HMAC verification failed -- wrong password or tampered file")
+        return aes256_cbc_decrypt(ct, _v1_key(password, salt), iv)
+    if data.startswith(FERNET_MAGIC_V1):
+        o = len(FERNET_MAGIC_V1)
+        salt, body, mac = data[o:o + 16], data[o + 16:-32], data[-32:]
+        if not hmac.compare_digest(mac, hmac.new(_v1_key(password, salt)[:16], body, hashlib.sha256).digest()):
+            raise ValueError("HMAC verification failed -- wrong password or tampered file")
+        return aes256_cbc_decrypt(body[25:], _v1_key(password + "_enc", salt), body[9:25])
+    raise ValueError("Unknown file format")
+
+
+# ---------------------------------------------------------------------------
+# File-level operations
+# ---------------------------------------------------------------------------
+def _atomic_write(out_path: str, force: bool):
+    if os.path.exists(out_path) and not force:
+        raise FileExistsError(f"{out_path} exists (use --force)")
+    tmp = out_path + f".part-{secrets.token_hex(4)}"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    return tmp, os.fdopen(fd, "wb")
+
+
+def encrypt_file(inp: str, out: str, password: Optional[str], key: Optional[bytes],
+                 cipher: int, force: bool) -> EncryptionResult:
+    t0 = time.perf_counter()
+    tmp, dst = _atomic_write(out, force)
     try:
-        with open(input_path, "rb") as f:
-            plaintext = f.read()
-
-        file_size = len(plaintext)
-        salt = os.urandom(SALT_SIZE)
-        iv = os.urandom(IV_SIZE)
-        key = derive_key(password, salt)
-
-        # Encrypt
-        ciphertext = aes256_cbc_encrypt(plaintext, key, iv)
-
-        # HMAC for integrity (covers salt + iv + ciphertext)
-        hmac_key = derive_key(password + "_hmac", salt)
-        mac = compute_hmac(hmac_key, salt + iv + ciphertext)
-
-        # Write encrypted file
-        with open(output_path, "wb") as f:
-            f.write(AES_MAGIC)
-            f.write(salt)
-            f.write(iv)
-            f.write(mac)
-            f.write(ciphertext)
-
-        elapsed = (time.perf_counter() - start) * 1000
-        return EncryptionResult(
-            mode="encrypt", algorithm="aes256", input_file=input_path,
-            output_file=output_path, file_size_bytes=file_size,
-            elapsed_ms=round(elapsed, 2), success=True,
-            message=f"Encrypted {file_size:,} bytes -> {output_path}",
-        )
-
-    except Exception as e:
-        elapsed = (time.perf_counter() - start) * 1000
-        return EncryptionResult(
-            mode="encrypt", algorithm="aes256", input_file=input_path,
-            output_file=output_path, file_size_bytes=0,
-            elapsed_ms=round(elapsed, 2), success=False,
-            message=f"Encryption failed: {e}",
-        )
+        with open(inp, "rb") as src, dst:
+            n = encrypt_stream(src, dst, password, key, cipher)
+        os.replace(tmp, out)
+        return EncryptionResult("encrypt", CIPHER_NAMES[cipher], inp, out, n,
+                                round((time.perf_counter() - t0) * 1000, 1), True,
+                                f"Encrypted {n:,} bytes -> {out}")
+    except BaseException:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+        raise
 
 
-def decrypt_file_aes256(input_path: str, output_path: str, password: str) -> EncryptionResult:
-    """Decrypt AES-256-CBC encrypted file with HMAC verification."""
-    start = time.perf_counter()
-
+def decrypt_file(inp: str, out: str, password: Optional[str], key: Optional[bytes],
+                 force: bool) -> EncryptionResult:
+    t0 = time.perf_counter()
+    with open(inp, "rb") as f:
+        magic = f.read(8)
+    tmp, dst = _atomic_write(out, force)
     try:
-        with open(input_path, "rb") as f:
-            data = f.read()
-
-        # Parse header
-        header_size = len(AES_MAGIC) + SALT_SIZE + IV_SIZE + HMAC_SIZE
-        if len(data) < header_size:
-            raise ValueError("File too small  -- not a valid encrypted file")
-
-        magic = data[:len(AES_MAGIC)]
-        if magic != AES_MAGIC:
-            raise ValueError(f"Invalid magic bytes  -- expected AES256v1 encrypted file")
-
-        offset = len(AES_MAGIC)
-        salt = data[offset:offset + SALT_SIZE]
-        offset += SALT_SIZE
-        iv = data[offset:offset + IV_SIZE]
-        offset += IV_SIZE
-        stored_mac = data[offset:offset + HMAC_SIZE]
-        offset += HMAC_SIZE
-        ciphertext = data[offset:]
-
-        # Verify HMAC first (authenticate before decrypt)
-        key = derive_key(password, salt)
-        hmac_key = derive_key(password + "_hmac", salt)
-        expected_mac = compute_hmac(hmac_key, salt + iv + ciphertext)
-
-        if not hmac.compare_digest(stored_mac, expected_mac):
-            raise ValueError("HMAC verification failed  -- wrong password or tampered file")
-
-        # Decrypt
-        plaintext = aes256_cbc_decrypt(ciphertext, key, iv)
-
-        with open(output_path, "wb") as f:
-            f.write(plaintext)
-
-        elapsed = (time.perf_counter() - start) * 1000
-        return EncryptionResult(
-            mode="decrypt", algorithm="aes256", input_file=input_path,
-            output_file=output_path, file_size_bytes=len(plaintext),
-            elapsed_ms=round(elapsed, 2), success=True,
-            message=f"Decrypted -> {output_path} ({len(plaintext):,} bytes)",
-        )
-
-    except Exception as e:
-        elapsed = (time.perf_counter() - start) * 1000
-        return EncryptionResult(
-            mode="decrypt", algorithm="aes256", input_file=input_path,
-            output_file=output_path, file_size_bytes=0,
-            elapsed_ms=round(elapsed, 2), success=False,
-            message=f"Decryption failed: {e}",
-        )
+        with open(inp, "rb") as src, dst:
+            if magic == MAGIC_V2:
+                n = decrypt_stream(src, dst, password, key)
+                src.seek(28)
+                algo = CIPHER_NAMES.get(src.read(1)[0], "?")
+                msg = f"Decrypted {n:,} bytes -> {out}"
+            elif magic in (AES_MAGIC_V1, FERNET_MAGIC_V1):
+                if password is None:
+                    raise ValueError("v1 files need the password")
+                pt = decrypt_v1(src.read(), password)
+                dst.write(pt)
+                n, algo = len(pt), "v1 AES-256-CBC (legacy)"
+                msg = (f"Decrypted legacy v1 file ({n:,} bytes) -> {out}. "
+                       "Re-encrypt it with v2: v1 used only 100k PBKDF2 iterations.")
+            else:
+                raise ValueError("Not a file produced by this tool")
+        os.replace(tmp, out)
+        return EncryptionResult("decrypt", algo, inp, out, n,
+                                round((time.perf_counter() - t0) * 1000, 1), True, msg)
+    except BaseException:
+        if os.path.exists(tmp):
+            os.remove(tmp)   # Why: never leave unauthenticated plaintext behind
+        raise
 
 
-# ---------------------------------------------------------------------------
-# Fernet-like implementation (AES-128-CBC + HMAC-SHA256)
-# ---------------------------------------------------------------------------
-# Why "Fernet-like": We implement the Fernet spec without the `cryptography`
-# library dependency. Fernet = Version || Timestamp || IV || Ciphertext || HMAC
-
-def encrypt_file_fernet(input_path: str, output_path: str, password: str) -> EncryptionResult:
-    """
-    Encrypt file using Fernet-like authenticated encryption.
-    Why Fernet: Provides authenticated encryption (confidentiality + integrity)
-    in a single operation. Simpler API than raw AES + HMAC.
-    """
-    start = time.perf_counter()
-
-    try:
-        with open(input_path, "rb") as f:
-            plaintext = f.read()
-
-        file_size = len(plaintext)
-        salt = os.urandom(SALT_SIZE)
-
-        # Fernet uses 32 bytes: 16 for signing (HMAC), 16 for encryption (AES-128)
-        key_material = derive_key(password, salt, key_size=32)
-        signing_key = key_material[:16]
-        encryption_key = key_material[16:]
-
-        # Pad the encryption key to 32 bytes for AES-256
-        # (Our impl is AES-256; we derive a 32-byte encryption key separately)
-        enc_key_full = derive_key(password + "_enc", salt, key_size=32)
-
-        iv = os.urandom(IV_SIZE)
-        timestamp = struct.pack(">Q", int(time.time()))
-
-        # Encrypt with AES-256-CBC
-        ciphertext = aes256_cbc_encrypt(plaintext, enc_key_full, iv)
-
-        # Build token: version(1) || timestamp(8) || iv(16) || ciphertext
-        version = b'\x80'
-        token_body = version + timestamp + iv + ciphertext
-
-        # HMAC over entire token body
-        mac = hmac.new(signing_key, token_body, hashlib.sha256).digest()
-
-        # Write: magic || salt || token_body || hmac
-        with open(output_path, "wb") as f:
-            f.write(FERNET_MAGIC)
-            f.write(salt)
-            f.write(token_body)
-            f.write(mac)
-
-        elapsed = (time.perf_counter() - start) * 1000
-        return EncryptionResult(
-            mode="encrypt", algorithm="fernet", input_file=input_path,
-            output_file=output_path, file_size_bytes=file_size,
-            elapsed_ms=round(elapsed, 2), success=True,
-            message=f"Encrypted (Fernet) {file_size:,} bytes -> {output_path}",
-        )
-
-    except Exception as e:
-        elapsed = (time.perf_counter() - start) * 1000
-        return EncryptionResult(
-            mode="encrypt", algorithm="fernet", input_file=input_path,
-            output_file=output_path, file_size_bytes=0,
-            elapsed_ms=round(elapsed, 2), success=False,
-            message=f"Encryption failed: {e}",
-        )
-
-
-def decrypt_file_fernet(input_path: str, output_path: str, password: str) -> EncryptionResult:
-    """Decrypt Fernet-encrypted file."""
-    start = time.perf_counter()
-
-    try:
-        with open(input_path, "rb") as f:
-            data = f.read()
-
-        magic = data[:len(FERNET_MAGIC)]
-        if magic != FERNET_MAGIC:
-            raise ValueError("Not a Fernet-encrypted file")
-
-        offset = len(FERNET_MAGIC)
-        salt = data[offset:offset + SALT_SIZE]
-        offset += SALT_SIZE
-
-        # Token body is everything except magic, salt, and trailing HMAC
-        token_body = data[offset:-HMAC_SIZE]
-        stored_mac = data[-HMAC_SIZE:]
-
-        # Derive keys
-        key_material = derive_key(password, salt, key_size=32)
-        signing_key = key_material[:16]
-        enc_key_full = derive_key(password + "_enc", salt, key_size=32)
-
-        # Verify HMAC
-        expected_mac = hmac.new(signing_key, token_body, hashlib.sha256).digest()
-        if not hmac.compare_digest(stored_mac, expected_mac):
-            raise ValueError("HMAC verification failed  -- wrong password or tampered file")
-
-        # Parse token body
-        version = token_body[0:1]
-        timestamp = struct.unpack(">Q", token_body[1:9])[0]
-        iv = token_body[9:25]
-        ciphertext = token_body[25:]
-
-        # Decrypt
-        plaintext = aes256_cbc_decrypt(ciphertext, enc_key_full, iv)
-
-        with open(output_path, "wb") as f:
-            f.write(plaintext)
-
-        elapsed = (time.perf_counter() - start) * 1000
-        return EncryptionResult(
-            mode="decrypt", algorithm="fernet", input_file=input_path,
-            output_file=output_path, file_size_bytes=len(plaintext),
-            elapsed_ms=round(elapsed, 2), success=True,
-            message=f"Decrypted (Fernet) -> {output_path} ({len(plaintext):,} bytes)",
-        )
-
-    except Exception as e:
-        elapsed = (time.perf_counter() - start) * 1000
-        return EncryptionResult(
-            mode="decrypt", algorithm="fernet", input_file=input_path,
-            output_file=output_path, file_size_bytes=0,
-            elapsed_ms=round(elapsed, 2), success=False,
-            message=f"Decryption failed: {e}",
-        )
-
-
-# ---------------------------------------------------------------------------
-# Key generation
-# ---------------------------------------------------------------------------
-
-def generate_key(algorithm: str) -> EncryptionResult:
-    """Generate a random encryption key."""
-    if algorithm == "aes256":
-        key = os.urandom(32)
-        key_hex = key.hex()
-        msg = f"AES-256 key (hex): {key_hex}"
-    else:  # fernet
-        key = os.urandom(32)
-        key_hex = key.hex()
-        msg = f"Fernet key (hex): {key_hex}"
-
-    return EncryptionResult(
-        mode="genkey", algorithm=algorithm, input_file="",
-        output_file="", file_size_bytes=0, elapsed_ms=0,
-        success=True, message=msg, key_hex=key_hex,
-    )
-
-
-# ---------------------------------------------------------------------------
-# Reporting
-# ---------------------------------------------------------------------------
-
-def print_report(result: EncryptionResult) -> None:
-    print("=== File Encryption & Decryption Tool ===\n")
-
-    status = "OK SUCCESS" if result.success else "FAIL FAILED"
-    print(f"  Status    : {status}")
-    print(f"  Mode      : {result.mode.upper()}")
-    print(f"  Algorithm : {result.algorithm.upper()}")
-
-    if result.mode == "genkey":
-        print(f"\n  Generated Key: {result.key_hex}")
-        print(f"\n  [!] Store this key securely! Anyone with this key can decrypt your files.")
-    else:
-        print(f"  Input     : {result.input_file}")
-        print(f"  Output    : {result.output_file}")
-        print(f"  Size      : {result.file_size_bytes:,} bytes")
-        print(f"  Time      : {result.elapsed_ms:.1f} ms")
-
-    print(f"\n  {result.message}")
-
-    print("\n  Security Notes:")
-    print("    - AES-256 is approved for TOP SECRET by NSA (Suite B)")
-    print("    - PBKDF2 with 100,000 iterations slows password brute-force")
-    print("    - HMAC-SHA256 provides integrity  -- detects tampering")
-    print("    - CBC mode requires unique IV per encryption (generated randomly)")
-    print("    - For production: use the `cryptography` library (side-channel resistant)")
-    print("    - Best practice: Argon2id for key derivation in new systems")
-    print()
-    print("  Limitations:")
-    print("    - Pure-Python AES: correct but not side-channel resistant")
-    print("    - Entire file loaded into memory (large files may cause issues)")
-    print("    - No folder encryption  -- process files individually")
-    print("    - Password strength directly affects security")
+def file_info(path: str) -> dict:
+    with open(path, "rb") as f:
+        head = f.read(HEADER_LEN)
+    if head[:8] == MAGIC_V2:
+        h = parse_header(head)
+        return {"format": "STENC v2", "cipher": CIPHER_NAMES.get(h["cipher"], "?"),
+                "kdf": "scrypt" if h["kdf"] == KDF_SCRYPT else "raw 256-bit key file",
+                "scrypt": f"N=2^{h['ln']}, r={h['r']}, p={h['p']}" if h["kdf"] == KDF_SCRYPT else None,
+                "chunk_size": h["chunk"], "size_on_disk": os.path.getsize(path)}
+    if head[:8] in (AES_MAGIC_V1, FERNET_MAGIC_V1):
+        return {"format": f"v1 ({head[:8].decode()})", "kdf": "PBKDF2-SHA256 100k (WEAK: re-encrypt)",
+                "cipher": "AES-256-CBC + HMAC-SHA256", "size_on_disk": os.path.getsize(path)}
+    return {"format": "unknown"}
 
 
 # ---------------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------------
+def _read_keyfile(path: str) -> bytes:
+    raw = open(path, "rb").read().strip()
+    try:
+        key = bytes.fromhex(raw.decode())
+    except ValueError:
+        key = raw
+    if len(key) != 32:
+        raise ValueError("Key file must contain 32 bytes (64 hex chars); create one with --mode genkey")
+    return key
+
+
+def _get_password(args: argparse.Namespace, confirm: bool) -> str:
+    if args.password:
+        print("  [!] --password is visible in shell history and the process list; prefer the prompt",
+              file=sys.stderr)
+        return args.password
+    if args.password_file:
+        return open(args.password_file, encoding="utf-8").readline().rstrip("\r\n")
+    if os.environ.get("FILE_ENC_PASSWORD"):
+        return os.environ["FILE_ENC_PASSWORD"]
+    pw = getpass.getpass("  Password: ")
+    if confirm:
+        if getpass.getpass("  Confirm : ") != pw:
+            raise ValueError("Passwords do not match")
+        if len(pw) < 12:
+            print("  [!] Short password: offline guessing is the only thing standing between an "
+                  "attacker and this file. Use 4+ random words.", file=sys.stderr)
+    return pw
+
 
 def main() -> None:
-    parser = argparse.ArgumentParser(
-        description="Encrypt/decrypt files using AES-256 or Fernet",
-    )
-    parser.add_argument("--mode", required=True,
-                        choices=["encrypt", "decrypt", "genkey"],
-                        help="Operation mode")
-    parser.add_argument("--algorithm", default="aes256",
-                        choices=["aes256", "fernet"],
-                        help="Encryption algorithm (default: aes256)")
-    parser.add_argument("--file", help="Input file path")
-    parser.add_argument("--output", help="Output file path (default: input + .enc / - .enc)")
-    parser.add_argument("--password", help="Encryption password")
-    parser.add_argument("--output-json", help="Write JSON report to file")
+    ap = argparse.ArgumentParser(description="Streaming authenticated file encryption (STENC v2)")
+    ap.add_argument("--mode", required=True, choices=["encrypt", "decrypt", "genkey", "info"])
+    ap.add_argument("--file", help="Input file")
+    ap.add_argument("--output", help="Output path (default: <file>.enc / strip .enc)")
+    ap.add_argument("--keyfile", help="Use a 256-bit key file instead of a password (genkey writes it)")
+    ap.add_argument("--password", help="Discouraged; use the prompt, --password-file or FILE_ENC_PASSWORD")
+    ap.add_argument("--password-file", help="Read password from first line of this file")
+    ap.add_argument("--cipher", choices=["auto", "gcm", "ctr-hmac"], default="auto",
+                    help="auto = GCM if `cryptography` is installed, else CTR+HMAC")
+    ap.add_argument("--algorithm", help=argparse.SUPPRESS)   # accepted for v1 CLI compatibility
+    ap.add_argument("--force", action="store_true", help="Overwrite output")
+    ap.add_argument("--output-json", help="Write JSON result")
+    a = ap.parse_args()
 
-    args = parser.parse_args()
+    try:
+        if a.mode == "genkey":
+            path = a.keyfile or a.output
+            if not path:
+                ap.error("--keyfile PATH required for genkey (keys are never printed)")
+            if os.path.exists(path) and not a.force:
+                raise FileExistsError(f"{path} exists (use --force)")
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w") as f:
+                f.write(secrets.token_hex(32) + "\n")
+            print(f"  256-bit key written to {path} (mode 0600). Back it up: lose it and the data is gone.")
+            return
+        if not a.file:
+            ap.error("--file required")
+        if a.mode == "info":
+            for k, v in file_info(a.file).items():
+                if v is not None:
+                    print(f"  {k:<13}: {v}")
+            return
 
-    if args.mode == "genkey":
-        result = generate_key(args.algorithm)
-    else:
-        if not args.file:
-            parser.error("--file is required for encrypt/decrypt")
-        if not args.password:
-            parser.error("--password is required for encrypt/decrypt")
-
-        # Determine output path
-        if args.output:
-            output_path = args.output
-        elif args.mode == "encrypt":
-            output_path = args.file + ".enc"
+        key = _read_keyfile(a.keyfile) if a.keyfile else None
+        if a.mode == "encrypt":
+            cipher = {"gcm": CIPHER_GCM, "ctr-hmac": CIPHER_CTR_HMAC}.get(
+                a.cipher, CIPHER_GCM if AESGCM else CIPHER_CTR_HMAC)
+            if cipher == CIPHER_GCM and AESGCM is None:
+                ap.error("--cipher gcm needs `pip install cryptography`")
+            if cipher == CIPHER_CTR_HMAC and os.path.getsize(a.file) > 20 * 1024 * 1024:
+                print("  [!] Pure-Python AES is slow for large files; `pip install cryptography` for GCM",
+                      file=sys.stderr)
+            pw = None if key else _get_password(a, confirm=True)
+            res = encrypt_file(a.file, a.output or a.file + ".enc", pw, key, cipher, a.force)
         else:
-            if args.file.endswith(".enc"):
-                output_path = args.file[:-4]
-            else:
-                output_path = args.file + ".dec"
+            with open(a.file, "rb") as f:
+                head = f.read(HEADER_LEN)
+            needs_pw = not (head[:8] == MAGIC_V2 and head[8] == KDF_RAWKEY)
+            pw = _get_password(a, confirm=False) if needs_pw else None
+            default_out = a.file[:-4] if a.file.endswith(".enc") else a.file + ".dec"
+            res = decrypt_file(a.file, a.output or default_out, pw, key, a.force)
+    except (ValueError, OSError) as exc:
+        print(f"  FAILED: {exc}")
+        sys.exit(1)
 
-        if args.algorithm == "aes256":
-            if args.mode == "encrypt":
-                result = encrypt_file_aes256(args.file, output_path, args.password)
-            else:
-                result = decrypt_file_aes256(args.file, output_path, args.password)
-        else:  # fernet
-            if args.mode == "encrypt":
-                result = encrypt_file_fernet(args.file, output_path, args.password)
-            else:
-                result = decrypt_file_fernet(args.file, output_path, args.password)
-
-    print_report(result)
-
-    if args.output_json:
-        with open(args.output_json, "w", encoding="utf-8") as f:
-            json.dump(asdict(result), f, indent=2)
-        print(f"\n  JSON report written to {args.output_json}")
+    print(f"  [OK] {res.message}")
+    print(f"       {res.algorithm}, {res.elapsed_ms:.0f} ms")
+    if a.output_json:
+        with open(a.output_json, "w", encoding="utf-8") as f:
+            json.dump(asdict(res), f, indent=2)
 
 
 if __name__ == "__main__":

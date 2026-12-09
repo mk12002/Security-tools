@@ -43,9 +43,10 @@ import math
 import os
 import random
 import re
+import urllib.parse
 from collections import defaultdict
 from dataclasses import dataclass, asdict, field
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Dict, List, Optional, Set
 
 
@@ -94,6 +95,14 @@ CLF_TIME_FMT = "%d/%b/%Y:%H:%M:%S %z"
 KV_RE = re.compile(r'(\w+)=(?:"([^"]*)"|(\S+))')
 
 
+def _utc_naive(ts: Optional[datetime]) -> Optional[datetime]:
+    """Why: CLF timestamps carry an offset, many JSON logs don't. Comparing
+    aware and naive datetimes raises, so everything becomes naive UTC."""
+    if ts is not None and ts.tzinfo is not None:
+        ts = ts.astimezone(timezone.utc).replace(tzinfo=None)
+    return ts
+
+
 def _parse_clf(line: str) -> Optional[Event]:
     m = CLF_RE.match(line)
     if not m:
@@ -109,7 +118,7 @@ def _parse_clf(line: str) -> Optional[Event]:
         method=m.group("method"),
         path=m.group("path"),
         status=int(m.group("status")),
-        timestamp=ts,
+        timestamp=_utc_naive(ts),
         user_agent=m.group("ua") or "",
         size=int(size_str) if size_str and size_str != "-" else 0,
         raw=line,
@@ -136,7 +145,7 @@ def _parse_json(line: str) -> Optional[Event]:
         method=str(obj.get("method", obj.get("request_method", "GET"))),
         path=str(obj.get("path", obj.get("uri", "/"))),
         status=int(obj.get("status", obj.get("response_code", 0))),
-        timestamp=ts,
+        timestamp=_utc_naive(ts),
         user_agent=str(obj.get("user_agent", obj.get("http_user_agent", ""))),
         size=int(obj.get("size", obj.get("body_bytes_sent", 0))),
         raw=line,
@@ -181,20 +190,83 @@ def load_events(logfile: str) -> List[Event]:
 # ---------------------------------------------------------------------------
 # Why signature rules: deterministic, low false-positive, explainable in SOC.
 
-# Attack payload patterns in request paths/query strings
-SQLI_PATTERNS = re.compile(
-    r"('|\b(union|select|insert|drop|delete|update|exec)\b.*"
-    r"(from|where|set|into|table)|--|;.*=)", re.I
-)
-XSS_PATTERNS = re.compile(r"(<script|javascript:|on\w+=|alert\(|eval\()", re.I)
-PATH_TRAVERSAL_RE = re.compile(r"\.\./|\.\.\\|%2e%2e", re.I)
-COMMAND_INJECTION_RE = re.compile(r"[;&|`]|\$\(|%0a|%0d", re.I)
+# Attack payload signatures, applied to the URL-decoded request target.
+# Why decode first: real attacks arrive percent-encoded (and often double-
+# encoded); matching the raw CLF path misses "%27%20OR%201%3D1".
+# Why each pattern is anchored to attack *syntax* rather than single
+# characters: the previous version flagged every "&" (all query strings) as
+# command injection and every apostrophe (O'Brien) as SQLi.
+SIGNATURES = [
+    # (name, regex, severity, MITRE technique)
+    ("Log4Shell/JNDI", re.compile(r"\$\{\s*(?:jndi|\$\{[^}]*\}|lower:|upper:|env:|sys:)", re.I),
+     "HIGH", "T1190"),
+    ("SQLi", re.compile(
+        r"(?:'|\")\s*(?:or|and)\s+[\w'\"]+\s*(?:=|like)|\bunion\b[\s/*+]+(?:all\s+)?select\b"
+        r"|\b(?:sleep|pg_sleep|benchmark)\s*\(|\bwaitfor\s+delay\b|information_schema"
+        r"|'\s*(?:--|#|/\*)|;\s*(?:drop|insert|update|delete|exec)\b|\bxp_cmdshell\b", re.I),
+     "HIGH", "T1190"),
+    ("XSS", re.compile(
+        r"<\s*(?:script|svg|img|iframe|body|details|math)\b[^>]*(?:>|\bon\w+\s*=)"
+        r"|javascript\s*:|\bon(?:error|load|focus|mouseover|toggle|begin)\s*=", re.I),
+     "HIGH", "T1189"),
+    ("SSTI", re.compile(r"\{\{.*(?:__class__|config|self|request|\d+\s*\*\s*\d+).*\}\}"
+                        r"|\$\{\s*\d+\s*\*\s*\d+\s*\}|<%=.*%>|#\{.*\}", re.I),
+     "HIGH", "T1190"),
+    ("PathTraversal", re.compile(r"(?:\.\.[/\\]){1,}|/etc/(?:passwd|shadow)|\bwin\.ini\b"
+                                 r"|/proc/self/|\bboot\.ini\b", re.I),
+     "HIGH", "T1083"),
+    ("CmdInj", re.compile(
+        r"(?:[;|`]|\$\(|&&|\|\|)\s*(?:id|whoami|uname|cat|ls|wget|curl|nc|bash|sh|powershell"
+        r"|cmd(?:\.exe)?|ping|nslookup|sleep)\b", re.I),
+     "HIGH", "T1059"),
+    ("SSRF", re.compile(r"(?:https?|gopher|dict|file)(?::|%3a)//(?:169\.254\.169\.254|metadata\."
+                        r"google\.internal|100\.100\.100\.200|127\.0\.0\.1|localhost|\[::1?\])", re.I),
+     "HIGH", "T1190"),
+    ("XXE", re.compile(r"<!(?:DOCTYPE|ENTITY)[^>]*(?:SYSTEM|PUBLIC)", re.I), "HIGH", "T1190"),
+    ("PrototypePollution", re.compile(r"(?:__proto__|constructor\[prototype\]|constructor\.prototype)",
+                                      re.I), "MED", "T1190"),
+    ("ExploitPath", re.compile(
+        r"/cgi-bin/.*(?:\.\.|%2e)|/vendor/phpunit/.*eval-stdin|/actuator/(?:env|heapdump|gateway)"
+        r"|/\+CSCOE\+/|/remote/fgt_lang|/mgmt/tm/util/bash|/owa/auth/.*\.aspx\?.*autodiscover"
+        r"|/api/v1/totp/user-backup-code|/ui/vropspluginui|/wls-wsat/", re.I),
+     "HIGH", "T1190"),
+]
+
+# Benign path prefixes that should never trigger payload rules (static assets).
+BENIGN_EXT = re.compile(r"\.(?:css|js|png|jpe?g|gif|svg|ico|woff2?|map)$", re.I)
 
 # Known scanner/bot user agents
 BOT_UA_PATTERNS = re.compile(
-    r"(nikto|sqlmap|nmap|dirbuster|gobuster|wpscan|nuclei|masscan|zgrab|curl/|python-requests)",
+    r"(nikto|sqlmap|nmap|dirbuster|gobuster|feroxbuster|ffuf|wpscan|nuclei|masscan|zgrab"
+    r"|httpx|katana|acunetix|nessus|openvas|interactsh|curl/|python-requests|go-http-client"
+    r"|libwww-perl)",
     re.I,
 )
+
+
+def _decode(path: str, rounds: int = 2) -> str:
+    """Percent-decode up to `rounds` times (double-encoding evasion)."""
+    for _ in range(rounds):
+        new = urllib.parse.unquote_plus(path)
+        if new == path:
+            break
+        path = new
+    return path
+
+
+def _compile_custom(rules: Dict) -> list:
+    """Load user signatures from the ruleset:
+    "custom_signatures": [{"name": "...", "pattern": "regex", "severity": "HIGH",
+                           "mitre": "T1190", "field": "path|user_agent"}]
+    """
+    out = []
+    for r in rules.get("custom_signatures", []):
+        try:
+            out.append((r["name"], re.compile(r["pattern"], re.I), r.get("severity", "MED"),
+                        r.get("mitre", ""), r.get("field", "path")))
+        except (KeyError, re.error) as exc:
+            print(f"[!] Skipping invalid custom signature {r!r}: {exc}")
+    return out
 
 
 def rule_engine(events: List[Event], rules: Dict) -> List[Alert]:
@@ -205,59 +277,79 @@ def rule_engine(events: List[Event], rules: Dict) -> List[Alert]:
     alerts: List[Alert] = []
 
     failures_threshold = int(rules.get("failures_threshold", 5))
+    window = timedelta(seconds=int(rules.get("failures_window_seconds", 300)))
     failure_statuses = set(rules.get("failure_statuses", [401, 403, 429]))
     scan_paths_threshold = int(rules.get("scan_paths_threshold", 15))
     unusual_endpoints = set(rules.get("unusual_endpoints", [
-        "/admin", "/.git", "/.env", "/wp-admin", "/wp-login.php",
-        "/phpmyadmin", "/actuator", "/server-status",
+        "/admin", "/.git", "/.git/config", "/.env", "/wp-admin", "/wp-login.php",
+        "/phpmyadmin", "/actuator", "/actuator/env", "/server-status", "/.aws/credentials",
+        "/.DS_Store", "/config.json", "/.svn/entries", "/debug/pprof", "/graphql",
     ]))
+    custom = _compile_custom(rules)
 
-    # Aggregation structures
-    failures_by_ip: Dict[str, int] = defaultdict(int)
+    failure_times: Dict[str, List[datetime]] = defaultdict(list)
+    failures_untimed: Dict[str, int] = defaultdict(int)
     paths_by_ip: Dict[str, Set[str]] = defaultdict(set)
     total_by_ip: Dict[str, int] = defaultdict(int)
     unusual_by_ip: Dict[str, Set[str]] = defaultdict(set)
-    payload_by_ip: Dict[str, List[str]] = defaultdict(list)
+    payload_by_ip: Dict[str, List[tuple]] = defaultdict(list)
     bot_ips: Dict[str, str] = {}
 
     for ev in events:
         total_by_ip[ev.ip] += 1
-        paths_by_ip[ev.ip].add(ev.path)
+        decoded = _decode(ev.path)
+        paths_by_ip[ev.ip].add(decoded.split("?", 1)[0])
 
-        # Brute-force
         if ev.status in failure_statuses:
-            failures_by_ip[ev.ip] += 1
+            if ev.timestamp:
+                failure_times[ev.ip].append(ev.timestamp)
+            else:
+                failures_untimed[ev.ip] += 1
 
-        # Unusual endpoints (deduplicated per IP)
-        if ev.path in unusual_endpoints:
-            unusual_by_ip[ev.ip].add(ev.path)
+        if decoded.split("?", 1)[0].rstrip("/") in unusual_endpoints or \
+                decoded.split("?", 1)[0] in unusual_endpoints:
+            unusual_by_ip[ev.ip].add(decoded.split("?", 1)[0])
 
-        # Attack payloads in path
-        if SQLI_PATTERNS.search(ev.path):
-            payload_by_ip[ev.ip].append(f"SQLi: {ev.path[:80]}")
-        elif XSS_PATTERNS.search(ev.path):
-            payload_by_ip[ev.ip].append(f"XSS: {ev.path[:80]}")
-        elif PATH_TRAVERSAL_RE.search(ev.path):
-            payload_by_ip[ev.ip].append(f"PathTraversal: {ev.path[:80]}")
-        elif COMMAND_INJECTION_RE.search(ev.path):
-            payload_by_ip[ev.ip].append(f"CmdInj: {ev.path[:80]}")
+        # Payload rules. Header-borne attacks (Log4Shell in User-Agent) are
+        # common, so the UA is scanned for the injection-class signatures too.
+        if not (BENIGN_EXT.search(decoded.split("?", 1)[0]) and "?" not in decoded):
+            for name, rx, sev, mitre in SIGNATURES:
+                if rx.search(decoded):
+                    payload_by_ip[ev.ip].append((name, sev, mitre, ev.status, decoded[:100]))
+                    break
+        if ev.user_agent:
+            ua = _decode(ev.user_agent)
+            for name, rx, sev, mitre in SIGNATURES[:3]:
+                if rx.search(ua):
+                    payload_by_ip[ev.ip].append((name + " (UA)", sev, mitre, ev.status, ua[:100]))
+                    break
+            if BOT_UA_PATTERNS.search(ev.user_agent):
+                bot_ips[ev.ip] = ev.user_agent[:60]
+        for name, rx, sev, mitre, fld in custom:
+            target = ev.user_agent if fld == "user_agent" else decoded
+            if rx.search(target or ""):
+                payload_by_ip[ev.ip].append((name, sev, mitre, ev.status, target[:100]))
 
-        # Bot user agent
-        if ev.user_agent and BOT_UA_PATTERNS.search(ev.user_agent):
-            bot_ips[ev.ip] = ev.user_agent[:60]
-
-    # --- Generate alerts ---
-
-    # 1. Brute-force
-    for ip, count in failures_by_ip.items():
-        if count >= failures_threshold:
+    # 1. Brute force within a sliding time window (two-pointer, O(n) per IP).
+    # Why a window: 5 failures spread over a month is a forgetful user, 5 in a
+    # minute is an attack.
+    for ip in set(failure_times) | set(failures_untimed):
+        times = sorted(failure_times.get(ip, []))
+        best, lo = 0, 0
+        for hi in range(len(times)):
+            while times[hi] - times[lo] > window:
+                lo += 1
+            best = max(best, hi - lo + 1)
+        best = max(best, failures_untimed.get(ip, 0))
+        if best >= failures_threshold:
             alerts.append(Alert(
-                severity="HIGH" if count >= failures_threshold * 3 else "MED",
+                severity="HIGH" if best >= failures_threshold * 3 else "MED",
                 category="Brute-force / credential stuffing",
                 ip=ip,
-                evidence=f"{count} auth failures (statuses {sorted(failure_statuses)})",
-                count=count,
-                mitre_tactic="TA0006 Credential Access",
+                evidence=f"{best} auth failures within {int(window.total_seconds())}s "
+                         f"(statuses {sorted(failure_statuses)})",
+                count=best,
+                mitre_tactic="TA0006 Credential Access / T1110",
             ))
 
     # 2. Scanning behavior
@@ -269,7 +361,7 @@ def rule_engine(events: List[Event], rules: Dict) -> List[Alert]:
                 ip=ip,
                 evidence=f"{len(paths)} unique paths probed, {total_by_ip[ip]} total requests",
                 count=len(paths),
-                mitre_tactic="TA0007 Discovery",
+                mitre_tactic="TA0043 Reconnaissance / T1595.003",
             ))
 
     # 3. Unusual endpoint access (deduplicated per IP)
@@ -280,20 +372,29 @@ def rule_engine(events: List[Event], rules: Dict) -> List[Alert]:
             ip=ip,
             evidence=f"Accessed: {', '.join(sorted(endpoints))}",
             count=len(endpoints),
-            mitre_tactic="TA0007 Discovery",
+            mitre_tactic="TA0007 Discovery / T1595.003",
         ))
 
-    # 4. Attack payloads
-    for ip, payloads in payload_by_ip.items():
-        # Deduplicate and cap display
-        unique = list(dict.fromkeys(payloads))[:5]
+    # 4. Attack payloads. Why the status split: a payload answered with 2xx
+    # (and not a WAF block) is the one an analyst must look at first - it may
+    # have reached the application.
+    for ip, hits in payload_by_ip.items():
+        kinds = sorted({h[0] for h in hits})
+        mitres = sorted({h[2] for h in hits if h[2]})
+        reached = [h for h in hits if 200 <= h[3] < 300]
+        samples = list(dict.fromkeys(f"{h[0]}: {h[4]}" for h in hits))[:5]
+        sev = "HIGH" if any(h[1] == "HIGH" for h in hits) else "MED"
+        cat = "Attack payload detected"
+        if reached:
+            cat += f" ({len(reached)} answered 2xx - verify impact)"
         alerts.append(Alert(
-            severity="HIGH",
-            category="Attack payload detected",
+            severity=sev,
+            category=cat,
             ip=ip,
-            evidence=f"{len(payloads)} malicious requests; samples: {'; '.join(unique)}",
-            count=len(payloads),
-            mitre_tactic="TA0001 Initial Access",
+            evidence=f"{len(hits)} malicious requests [{', '.join(kinds)}]; samples: "
+                     + "; ".join(samples),
+            count=len(hits),
+            mitre_tactic="TA0001 Initial Access / " + ",".join(mitres),
         ))
 
     # 5. Known scanner/bot UA
@@ -304,7 +405,7 @@ def rule_engine(events: List[Event], rules: Dict) -> List[Alert]:
             ip=ip,
             evidence=f"UA: {ua}",
             count=total_by_ip.get(ip, 1),
-            mitre_tactic="TA0043 Reconnaissance",
+            mitre_tactic="TA0043 Reconnaissance / T1595",
         ))
 
     return alerts

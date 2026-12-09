@@ -49,7 +49,15 @@ Limitations:
 - HTTP checks confirm exposure but cannot inspect IAM policies.
 - 403 may mean "private" or "exists but this specific action is denied".
 - Public read is hard to prove without a known object key; we infer from listing.
-- Write check uploads a tiny test object; delete it manually if found.
+- The WRITE check is opt-in (--test-write): it uploads a tiny uniquely-named
+  object and immediately deletes it. Only use it on buckets you own/are
+  authorised to test -- writing to someone else's bucket is unauthorised access.
+- --authenticated mode (boto3, your own credentials) inspects the real
+  configuration: Block Public Access (account + bucket), policy status,
+  Principal "*" statements, ACL grants, Object Ownership, default encryption,
+  versioning/MFA delete, and server access logging.
+- --permutations generates common bucket-name variants for discovery of your
+  OWN organisation's forgotten buckets (shadow data).
 """
 
 from __future__ import annotations
@@ -60,6 +68,7 @@ import random
 import re
 import ssl
 import string
+import sys
 import urllib.error
 import urllib.request
 from dataclasses import dataclass, asdict
@@ -122,6 +131,9 @@ def _http_request(
 # Provider URL builders
 # ---------------------------------------------------------------------------
 def _s3_url(bucket: str, region: Optional[str]) -> str:
+    if "." in bucket:
+        # Why: dotted names break the *.s3 wildcard certificate; use path-style.
+        return f"https://s3.{region or 'us-east-1'}.amazonaws.com/{bucket}"
     if region:
         return f"https://{bucket}.s3.{region}.amazonaws.com"
     return f"https://{bucket}.s3.amazonaws.com"
@@ -230,7 +242,10 @@ def _check_public_write(url: str) -> Tuple[bool, str]:
     test_url = url.rstrip("/") + "/" + rand_key
     status, _, _ = _http_request(test_url, method="PUT", data=b"bucket-exposure-test")
     if status in (200, 201, 204):
-        return True, f"Upload succeeded (status {status})  -- object: {rand_key}"
+        # Why: clean up immediately so the test leaves no artefact behind.
+        del_status, _, _ = _http_request(test_url, method="DELETE")
+        cleaned = "deleted" if del_status in (200, 204) else f"DELETE returned {del_status}: remove {rand_key} manually"
+        return True, f"Anonymous upload succeeded (status {status}); test object {cleaned}"
     return False, f"Upload returned {status}"
 
 
@@ -282,6 +297,7 @@ def assess_bucket(
     provider: str = "aws",
     region: Optional[str] = None,
     container: Optional[str] = None,
+    test_write: bool = False,
 ) -> BucketReport:
     """Run all checks for a single bucket and return a structured report."""
 
@@ -324,14 +340,15 @@ def assess_bucket(
         read_detail,
     ))
 
-    # WRITE
-    write_exposed, write_detail = _check_public_write(url)
-    findings.append(Finding(
-        "HIGH" if write_exposed else "LOW",
-        "Public WRITE",
-        write_exposed,
-        write_detail,
-    ))
+    # WRITE (opt-in: it is an active, state-changing test)
+    if test_write:
+        write_exposed, write_detail = _check_public_write(url)
+        findings.append(Finding(
+            "HIGH" if write_exposed else "LOW",
+            "Public WRITE",
+            write_exposed,
+            write_detail,
+        ))
 
     # ACL
     acl_exposed, acl_detail = _check_public_acl(url, provider)
@@ -356,6 +373,111 @@ def assess_bucket(
 
 
 # ---------------------------------------------------------------------------
+# Authenticated configuration audit (boto3, optional)
+# ---------------------------------------------------------------------------
+def authenticated_audit(bucket: str, profile: Optional[str] = None) -> List[Finding]:
+    """Read the bucket's real configuration with the caller's own credentials.
+    Why: anonymous HTTP checks only see symptoms; the config shows whether one
+    policy edit away from exposure (e.g. Block Public Access disabled)."""
+    try:
+        import boto3  # type: ignore
+        from botocore.exceptions import ClientError  # type: ignore
+    except ImportError:
+        return [Finding("INFO", "Authenticated audit", False, "boto3 not installed (pip install boto3)")]
+    sess = boto3.Session(profile_name=profile) if profile else boto3.Session()
+    s3 = sess.client("s3")
+    out: List[Finding] = []
+
+    def code(e: Exception) -> str:
+        return getattr(e, "response", {}).get("Error", {}).get("Code", str(e))
+
+    # Block Public Access: account level then bucket level
+    try:
+        acct = sess.client("sts").get_caller_identity()["Account"]
+        cfg = sess.client("s3control").get_public_access_block(AccountId=acct)["PublicAccessBlockConfiguration"]
+        off = [k for k, v in cfg.items() if not v]
+        out.append(Finding("MED" if off else "LOW", "Account Block Public Access", bool(off),
+                           f"disabled: {', '.join(off)}" if off else "all four settings enabled"))
+    except Exception as e:  # noqa: BLE001 - surface any API problem as info
+        out.append(Finding("MED", "Account Block Public Access", True, f"not configured / unreadable ({code(e)})"))
+    try:
+        cfg = s3.get_public_access_block(Bucket=bucket)["PublicAccessBlockConfiguration"]
+        off = [k for k, v in cfg.items() if not v]
+        out.append(Finding("HIGH" if off else "LOW", "Bucket Block Public Access", bool(off),
+                           f"disabled: {', '.join(off)}" if off else "all four settings enabled"))
+    except ClientError as e:
+        out.append(Finding("HIGH", "Bucket Block Public Access", True, f"not configured ({code(e)})"))
+    try:
+        st = s3.get_bucket_policy_status(Bucket=bucket)["PolicyStatus"]["IsPublic"]
+        out.append(Finding("HIGH" if st else "LOW", "Policy status (AWS evaluation)", st,
+                           "AWS evaluates the bucket policy as PUBLIC" if st else "not public"))
+    except ClientError as e:
+        if code(e) != "NoSuchBucketPolicy":
+            out.append(Finding("INFO", "Policy status", False, code(e)))
+    try:
+        pol = json.loads(s3.get_bucket_policy(Bucket=bucket)["Policy"])
+        for stmt in pol.get("Statement", []):
+            pr = stmt.get("Principal")
+            star = pr == "*" or (isinstance(pr, dict) and "*" in json.dumps(pr))
+            if stmt.get("Effect") == "Allow" and star and not stmt.get("Condition"):
+                out.append(Finding("HIGH", "Policy grants Principal '*' without Condition", True,
+                                   f"Sid={stmt.get('Sid', '-')} Action={stmt.get('Action')}"))
+        deny_http = any(s.get("Effect") == "Deny" and "aws:SecureTransport" in json.dumps(s.get("Condition", {}))
+                        for s in pol.get("Statement", []))
+        if not deny_http:
+            out.append(Finding("LOW", "No aws:SecureTransport deny (HTTP allowed)", True,
+                               "Add a Deny for aws:SecureTransport=false"))
+    except ClientError:
+        pass
+    try:
+        own = s3.get_bucket_ownership_controls(Bucket=bucket)["OwnershipControls"]["Rules"][0]["ObjectOwnership"]
+        out.append(Finding("LOW" if own == "BucketOwnerEnforced" else "MED", "Object Ownership",
+                           own != "BucketOwnerEnforced", f"{own} (BucketOwnerEnforced disables ACLs)"))
+    except ClientError as e:
+        out.append(Finding("MED", "Object Ownership", True, f"not set ({code(e)}); ACLs active"))
+    try:
+        grants = s3.get_bucket_acl(Bucket=bucket)["Grants"]
+        pub = [g["Permission"] for g in grants if "AllUsers" in g["Grantee"].get("URI", "")
+               or "AuthenticatedUsers" in g["Grantee"].get("URI", "")]
+        if pub:
+            out.append(Finding("HIGH", "Public ACL grants", True, ", ".join(pub)))
+    except ClientError:
+        pass
+    try:
+        rules = s3.get_bucket_encryption(Bucket=bucket)["ServerSideEncryptionConfiguration"]["Rules"]
+        algo = rules[0]["ApplyServerSideEncryptionByDefault"]["SSEAlgorithm"]
+        out.append(Finding("LOW", "Default encryption", False, algo))
+    except ClientError:
+        out.append(Finding("MED", "Default encryption", True, "not configured"))
+    try:
+        v = s3.get_bucket_versioning(Bucket=bucket)
+        on = v.get("Status") == "Enabled"
+        out.append(Finding("LOW" if on else "MED", "Versioning (ransomware/deletion recovery)", not on,
+                           f"{v.get('Status', 'Disabled')}, MFA delete {v.get('MFADelete', 'Disabled')}"))
+    except ClientError as e:
+        out.append(Finding("INFO", "Versioning", False, code(e)))
+    try:
+        lg = s3.get_bucket_logging(Bucket=bucket).get("LoggingEnabled")
+        out.append(Finding("LOW", "Server access logging", not lg,
+                           f"to {lg['TargetBucket']}" if lg else "disabled (use CloudTrail data events or access logs)"))
+    except ClientError:
+        pass
+    return out
+
+
+def permutations(base: str) -> List[str]:
+    words = ["", "-backup", "-backups", "-dev", "-staging", "-stage", "-prod", "-production", "-test",
+             "-logs", "-data", "-assets", "-static", "-media", "-uploads", "-files", "-public", "-private",
+             "-internal", "-archive", "-db", "-dump", "-terraform", "-tfstate", "-config", "-www", "-web"]
+    out = []
+    for w in words:
+        for name in (base + w, base + w.replace("-", "."), (w.strip("-") + "-" + base) if w else ""):
+            if name and 3 <= len(name) <= 63 and name not in out:
+                out.append(name)
+    return out
+
+
+# ---------------------------------------------------------------------------
 # Output
 # ---------------------------------------------------------------------------
 def print_report(report: BucketReport) -> None:
@@ -374,7 +496,7 @@ def print_report(report: BucketReport) -> None:
     exposed_any = False
     for f in report.findings:
         tag = "YES" if f.result else "NO"
-        print(f"  [{f.level:4s}] {f.check:14s}: {tag}  -- {f.detail}")
+        print(f"  [{f.level:4s}] {f.check:30s}: {tag}  -- {f.detail}")
         if f.result:
             exposed_any = True
 
@@ -423,6 +545,13 @@ def main() -> None:
                         help="Cloud provider (default: aws)")
     parser.add_argument("--region", help="AWS region (auto-detected if omitted)")
     parser.add_argument("--container", help="Azure Blob container name (Azure only)")
+    parser.add_argument("--test-write", action="store_true",
+                        help="Also attempt an anonymous upload+delete (ONLY on buckets you are authorised to test)")
+    parser.add_argument("--authenticated", action="store_true",
+                        help="AWS: audit real bucket config with your credentials (boto3)")
+    parser.add_argument("--profile", help="AWS profile for --authenticated")
+    parser.add_argument("--permutations", action="store_true",
+                        help="Check common name variants of --bucket-name (discovery of your own buckets)")
     parser.add_argument("--output-json", help="Write JSON report to file")
 
     args = parser.parse_args()
@@ -433,14 +562,18 @@ def main() -> None:
     # Collect bucket names
     buckets: List[str] = []
     if args.bucket_name:
-        buckets.append(args.bucket_name)
+        buckets.extend(permutations(args.bucket_name) if args.permutations else [args.bucket_name])
     if args.bucket_list:
         with open(args.bucket_list, "r") as f:
             buckets.extend(line.strip() for line in f if line.strip())
 
     all_reports: List[BucketReport] = []
     for bucket in buckets:
-        report = assess_bucket(bucket, args.provider, args.region, args.container)
+        report = assess_bucket(bucket, args.provider, args.region, args.container, args.test_write)
+        if args.permutations and not report.exists:
+            continue
+        if args.authenticated and args.provider == "aws" and report.exists:
+            report.findings.extend(authenticated_audit(bucket, args.profile))
         print_report(report)
         all_reports.append(report)
         if len(buckets) > 1:
@@ -451,6 +584,8 @@ def main() -> None:
         with open(args.output_json, "w", encoding="utf-8") as f:
             json.dump(payload, f, indent=2)
         print(f"\nJSON report written to {args.output_json}")
+    exposed = any(f.result and f.level == "HIGH" for r in all_reports for f in r.findings)
+    sys.exit(1 if exposed else 0)
 
 
 if __name__ == "__main__":

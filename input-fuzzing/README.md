@@ -1,49 +1,40 @@
 # Input Fuzzer
 
-## Problem Statement
-Input validation flaws (SQLi, XSS, SSTI, path traversal, command injection) remain the top web vulnerability class. Fuzzing parameters with known-bad payloads quickly identifies weak input handling.
+> `input-fuzzing/input_fuzzer.py` - Updated in v2
 
-## Threat Model
-- **Attacker**: Web attacker targeting form fields, URL parameters, or API inputs
-- **Techniques**: Injection payloads crafted to trigger errors or unexpected behavior
-- **Goal**: Achieve code execution, data extraction, or file system access
+## Problem
+Injection bugs (XSS, SQLi, SSTI, command injection, traversal, NoSQL) are still among the most common critical web findings.
 
-## What the Tool Does
-Sends categorized attack payloads to target parameters and analyzes responses:
-1. **SQLi** — error-based detection via database error signatures
-2. **XSS** — reflection detection (payload appears in response)
-3. **SSTI** — template expression evaluation (e.g., 49 appears for {{7*7}})
-4. **Path traversal** — sensitive file content detection (/etc/passwd markers)
-5. **Command injection** — OS command output detection
+## Threat model
+Attacker-controlled parameters reach an interpreter.
 
-Plus: baseline comparison, timing anomaly detection, WAF detection, custom payload files.
+## What it does
+- Low-false-positive oracles: arithmetic marker `9801547` for SSTI/cmdi, random XSS canary with **context detection** (HTML, attribute, script)
+- SQLi via error diff against a baseline, boolean differential and **confirmed** time-based tests
+- Path traversal and NoSQL operators; GET, form and JSON bodies; extra headers; `--types`, `--max-requests`
+- No destructive payloads
 
-## Detection Logic
-- Send baseline request → record status, size, timing
-- Send each payload → compare response against baseline
-- SQLi: regex match against 20+ database error patterns (MySQL, PostgreSQL, MSSQL, Oracle)
-- XSS: check if exact payload string appears in response body
-- SSTI: check if computed result (e.g., "49") appears when "{{7*7}}" was sent
-- Timing: flag responses >2x baseline as potential blind injection
-
-## Example Usage
+## Usage
 ```bash
-python input_fuzzer.py --url "https://target/search" --param q
-python input_fuzzer.py --url "https://target/api" --param id --payloads custom.txt
+python input_fuzzer.py --url "https://app/search" --param q --types xss,ssti
+python input_fuzzer.py --url https://app/api/items --method POST --json --base '{"id":1}' --param id --types sqli
 ```
 
-## Risks & False Positives
-- XSS reflection doesn't guarantee exploitability (encoding may prevent execution)
-- Timing anomalies can be network jitter, not injection
-- SSTI "49" could appear naturally in page content
+## How detection works
+- Every finding needs evidence that the payload was *interpreted* (computed marker, unescaped canary in an executable context, timing confirmed twice).
+
+## Output and exit codes
+Human-readable report on stdout; `--output-json` where listed in `--help`. Exit codes: `1` on HIGH findings.
+
+## What changed in v2
+- Rewritten around oracles; v1 flagged any reflected string as XSS.
 
 ## Limitations
-- No DOM-based detection (requires JavaScript rendering)
-- Blind SQLi requires timing analysis which is noisy
-- Single-parameter testing; doesn't test parameter interaction
+- Blind/out-of-band injections need an OAST endpoint.
+- WAFs may block payloads and hide bugs.
 
-## Interview Talking Points
-- "I use 5 payload categories because each targets a different vulnerability class"
-- "Baseline comparison is critical — without it, you can't distinguish anomalies from normal behavior"
-- "WAF detection matters because it changes how you interpret blocked responses"
-- "Error-based SQLi is the easiest to detect; blind SQLi needs timing or out-of-band channels"
+## References
+- [OWASP Testing Guide](https://owasp.org/www-project-web-security-testing-guide/)
+
+---
+Part of the [Security Tools Portfolio](../README.md). Run the test suite with `python -m pytest tests`.

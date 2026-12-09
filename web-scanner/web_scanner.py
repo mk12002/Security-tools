@@ -58,6 +58,8 @@ from __future__ import annotations
 import argparse
 import html
 import json
+import sys
+import urllib.error
 import random
 import re
 import ssl
@@ -66,7 +68,7 @@ import urllib.parse
 import urllib.request
 from dataclasses import dataclass, asdict
 from http.cookiejar import CookieJar
-from typing import Dict, List, Tuple
+from typing import Dict, List, Optional, Tuple
 
 
 # ---------------------------------------------------------------------------
@@ -86,7 +88,8 @@ class Issue:
 # HTTP fetching
 # ---------------------------------------------------------------------------
 def fetch_url(
-    url: str, timeout: int, user_agent: str, *, follow_redirects: bool = True
+    url: str, timeout: int, user_agent: str, *, follow_redirects: bool = True,
+    extra_headers: Optional[Dict[str, str]] = None,
 ) -> Tuple[int, Dict[str, str], bytes, str]:
     """Perform a safe HTTP(S) GET and return (status, headers, body, final_url).
 
@@ -119,21 +122,27 @@ def fetch_url(
         headers={
             "User-Agent": user_agent,
             "Accept": "text/html,application/xhtml+xml,*/*;q=0.8",
+            **(extra_headers or {}),
         },
     )
 
-    resp = opener.open(req, timeout=timeout)
-    status = resp.status
-
+    try:
+        resp = opener.open(req, timeout=timeout)
+    except urllib.error.HTTPError as e:
+        if not follow_redirects and e.code in (301, 302, 303, 307, 308):
+            raise
+        resp = e   # 4xx/5xx still carry headers and a body worth inspecting
     # Collect headers  -- multiple values for the same key joined with "; "
     headers: Dict[str, str] = {}
-    for key in resp.headers:
-        vals = resp.headers.get_all(key)
-        headers[key.lower()] = "; ".join(vals) if vals else ""
+    for key in set(k.lower() for k in resp.headers.keys()):
+        vals = resp.headers.get_all(key) or []
+        # Why newline for Set-Cookie: v1 joined with "; " which merged attributes of
+        # different cookies, so one cookie's Secure flag "covered" the next one.
+        headers[key] = ("\n" if key == "set-cookie" else ", ").join(vals)
 
     body = resp.read(512_000)  # cap at 512 KB to avoid memory issues
-    final_url = resp.url
-    return status, headers, body, final_url
+    final_url = resp.geturl()
+    return getattr(resp, "status", None) or resp.code, headers, body, final_url
 
 
 # ---------------------------------------------------------------------------
@@ -276,6 +285,83 @@ def check_info_disclosure(headers: Dict[str, str]) -> List[Issue]:
 # ---------------------------------------------------------------------------
 # CORS misconfiguration
 # ---------------------------------------------------------------------------
+def check_cors_active(url: str, timeout: int, ua: str) -> List[Issue]:
+    """Send hostile Origin headers and see whether they are reflected.
+    Why: a server that echoes ANY Origin with Allow-Credentials: true is worse than
+    '*' (browsers refuse '*' with credentials, but honour a reflected origin)."""
+    issues: List[Issue] = []
+    evil = f"https://evil-{_random_token(6).lower()}.example"
+    host = urllib.parse.urlsplit(url).hostname or ""
+    for origin, label in ((evil, "arbitrary origin"), ("null", "'null' origin (sandboxed iframes, file:)"),
+                          (f"https://{host}.{evil[8:]}", "suffix-match bypass"),
+                          (f"https://not{host}", "prefix-match bypass")):
+        try:
+            _, h, _, _ = fetch_url(url, timeout, ua, extra_headers={"Origin": origin})
+        except Exception:  # noqa: BLE001 - network errors just skip this probe
+            continue
+        acao = h.get("access-control-allow-origin", "")
+        cred = h.get("access-control-allow-credentials", "").lower() == "true"
+        if acao == origin:
+            issues.append(Issue(
+                "HIGH" if cred else "MED",
+                f"CORS trusts {label}",
+                f"Origin: {origin} -> ACAO: {acao}, credentials={'true' if cred else 'false'}",
+                "Attacker pages can read responses" + (" with the victim's cookies (account takeover/data theft)." if cred else "."),
+                "Validate Origin against an exact allow-list; never reflect it blindly or trust 'null'.",
+            ))
+            break
+    return issues
+
+
+SENSITIVE_PATHS = [
+    ("/.git/HEAD", r"^ref: refs/heads/", "HIGH", "Exposed .git directory (source code & secrets recoverable)"),
+    ("/.env", r"(?m)^(APP_KEY|DB_PASSWORD|DATABASE_URL|AWS_SECRET_ACCESS_KEY|SECRET_KEY)\s*=", "HIGH", "Exposed .env file with secrets"),
+    ("/.svn/entries", r"^\d+\s*$|svn:", "HIGH", "Exposed Subversion metadata"),
+    ("/.DS_Store", r"Bud1", "LOW", "Exposed .DS_Store (directory listing leak)"),
+    ("/server-status", r"Apache Server Status", "MED", "Apache mod_status exposed (live requests, client IPs)"),
+    ("/phpinfo.php", r"<title>phpinfo\(\)|PHP Version \d", "MED", "phpinfo() page exposed"),
+    ("/actuator/env", r'"activeProfiles"|"propertySources"', "HIGH", "Spring Boot Actuator /env exposed"),
+    ("/actuator/heapdump", r"JAVA PROFILE", "HIGH", "Spring Boot heap dump downloadable (contains secrets)"),
+    ("/.aws/credentials", r"aws_secret_access_key", "HIGH", "AWS credentials file exposed"),
+    ("/wp-config.php.bak", r"DB_PASSWORD", "HIGH", "WordPress config backup exposed"),
+    ("/config.json", r'"(password|secret|apiKey|api_key)"\s*:', "MED", "config.json with secret-looking keys"),
+    ("/swagger.json", r'"swagger"|"openapi"', "LOW", "API specification public (review exposed endpoints)"),
+    ("/graphql?query=%7B__schema%7Btypes%7Bname%7D%7D%7D", r'"__schema"', "MED", "GraphQL introspection enabled"),
+]
+
+
+def check_exposed_files(url: str, timeout: int, ua: str) -> List[Issue]:
+    """GET a short list of well-known sensitive paths. A random path is fetched
+    first so catch-all/SPA routes ("soft 404s") don't produce false positives."""
+    issues: List[Issue] = []
+    parts = urllib.parse.urlsplit(url)
+    root = f"{parts.scheme}://{parts.netloc}"
+    try:
+        _, _, soft404, _ = fetch_url(root + "/" + _random_token(12), timeout, ua)
+    except Exception:  # noqa: BLE001
+        soft404 = b""
+    soft = soft404.decode("utf-8", "replace")
+    for path, sig, sev, title in SENSITIVE_PATHS:
+        try:
+            st, _, body, _ = fetch_url(root + path, timeout, ua)
+        except Exception:  # noqa: BLE001
+            continue
+        text = body[:65536].decode("utf-8", "replace")
+        if st == 200 and re.search(sig, text) and not re.search(sig, soft):
+            issues.append(Issue(sev, title, f"GET {path} -> 200, signature matched",
+                                "Attackers scan for these paths within minutes of a site going live.",
+                                "Block dotfiles/backups at the web server, remove debug endpoints, rotate any exposed secrets."))
+    try:
+        st, _, body, _ = fetch_url(root + "/.well-known/security.txt", timeout, ua)
+        if st != 200 or b"Contact:" not in body:
+            issues.append(Issue("LOW", "No security.txt", "/.well-known/security.txt missing",
+                                "Researchers have no clear way to report vulnerabilities (RFC 9116).",
+                                "Publish security.txt with Contact: and Expires: fields."))
+    except Exception:  # noqa: BLE001
+        pass
+    return issues
+
+
 def check_cors(headers: Dict[str, str]) -> List[Issue]:
     """Detect overly permissive CORS configuration.
 
@@ -402,8 +488,7 @@ def analyze_cookies(headers: Dict[str, str]) -> List[Issue]:
     if not raw:
         return issues
 
-    # Robust split: ", <token>=" starts a new cookie; avoids breaking on Expires
-    cookies = re.split(r',\s*(?=[A-Za-z_][A-Za-z0-9_]*=)', raw)
+    cookies = raw.split("\n")
 
     for cookie in cookies:
         cookie = cookie.strip()
@@ -411,15 +496,25 @@ def analyze_cookies(headers: Dict[str, str]) -> List[Issue]:
             continue
 
         name = cookie.split("=", 1)[0].strip()
-        lower = cookie.lower()
+        # Why exact attribute parsing: v1 did substring checks, so a cookie named
+        # "insecure_pref" or a value containing "secure" counted as Secure.
+        attrs = {}
+        for part in cookie.split(";")[1:]:
+            k, _, v = part.strip().partition("=")
+            attrs[k.strip().lower()] = v.strip()
         missing: List[str] = []
 
-        if "secure" not in lower:
+        if "secure" not in attrs:
             missing.append("Secure")
-        if "httponly" not in lower:
+        if "httponly" not in attrs:
             missing.append("HttpOnly")
-        if "samesite" not in lower:
+        if "samesite" not in attrs:
             missing.append("SameSite")
+        if attrs.get("samesite", "").lower() == "none" and "secure" not in attrs:
+            issues.append(Issue("MED", "SameSite=None without Secure",
+                                f'"{name}" is rejected by modern browsers',
+                                "Chrome/Firefox drop SameSite=None cookies that lack Secure.",
+                                "Add Secure, or use SameSite=Lax."))
 
         if not missing:
             continue
@@ -466,6 +561,7 @@ def main() -> None:
     parser.add_argument("--url", required=True, help="Target URL (include query params for XSS reflection test)")
     parser.add_argument("--timeout", type=int, default=8, help="Request timeout in seconds")
     parser.add_argument("--user-agent", default="WebSecScanner/1.0", help="Custom User-Agent string")
+    parser.add_argument("--no-paths", action="store_true", help="Skip sensitive-file probes")
     parser.add_argument("--output-json", help="Write JSON report to file")
 
     args = parser.parse_args()
@@ -487,6 +583,9 @@ def main() -> None:
     all_issues.extend(check_cors(headers))
     all_issues.extend(analyze_cookies(headers))
     all_issues.extend(xss_reflection_check(args.url, args.timeout, args.user_agent))
+    all_issues.extend(check_cors_active(args.url, args.timeout, args.user_agent))
+    if not args.no_paths:
+        all_issues.extend(check_exposed_files(args.url, args.timeout, args.user_agent))
 
     if not all_issues:
         print("No issues detected.")
@@ -513,6 +612,7 @@ def main() -> None:
         with open(args.output_json, "w", encoding="utf-8") as f:
             json.dump(payload, f, indent=2)
         print(f"Report written to {args.output_json}")
+    sys.exit(1 if any(i.level == "HIGH" for i in all_issues) else 0)
 
 
 if __name__ == "__main__":

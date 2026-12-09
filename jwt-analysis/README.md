@@ -1,47 +1,42 @@
 # JWT Token Analyzer
 
-## Problem Statement
-JWTs are used everywhere for stateless auth, but misconfigured tokens enable signature bypass, privilege escalation, and token forgery. Many developers don't understand the security implications of algorithm choices.
+> `jwt-analysis/jwt_analyzer.py` - Updated in v2
 
-## Threat Model
-- **Attacker**: Authenticated user attempting privilege escalation, or attacker with a captured token
-- **Techniques**: Algorithm confusion (alg=none, HS/RS), header injection (jku/jwk/x5u), signature stripping
-- **Goal**: Forge tokens, escalate privileges, or extend session lifetime
+## Problem
+JWT misconfigurations enable signature bypass, key confusion and token forgery.
 
-## What the Tool Does
-Decodes and analyzes JWT tokens for known vulnerabilities:
-1. Header/payload decode and display
-2. Algorithm confusion checks (alg=none, HS256 on RS256-signed tokens)
-3. Header injection vectors (jku, jwk, x5u, kid)
-4. Signature presence/absence detection
-5. Lifetime analysis (exp, iat, nbf validation)
-6. Sensitive data detection in payload (passwords, SSNs, emails)
-7. Sample vulnerable token generator for testing
+## Threat model
+Attacker forges or replays a token: `alg=none`, HS/RS confusion, weak HMAC secret, injected `jku`/`jwk`/`x5u`/`kid`, psychic signatures (CVE-2022-21449).
 
-## Detection Logic
-- Decode base64url header → check `alg` field against known-weak values
-- Check for injectable header fields that can redirect key verification
-- Validate time claims against current time with configurable skew
-- Scan payload values against sensitive data regex patterns
+## What it does
+- Header checks: alg (incl. none/case tricks), jku/jwk/x5u/x5c, `kid` traversal/SQL/command patterns, `crit`, `b64`, `typ`
+- JWE (encrypted) tokens recognised and analysed
+- Signature length vs algorithm; all-zero ECDSA (psychic signatures)
+- **Offline weak-HMAC check** against common secrets plus `--wordlist`
+- `--verify-key` verifies RS256/384/512 with a PEM, JWK or JWKS
+- Lifetime and sensitive-claim checks; `Bearer` prefix accepted; stdin input
 
-## Example Usage
+## Usage
 ```bash
-python jwt_analyzer.py --token "eyJhbGciOiJub25lIn0.eyJzdWIiOiIxMjM0In0."
-python jwt_analyzer.py --generate-sample
+python jwt_analyzer.py --token "eyJ..."
+echo "$TOKEN" | python jwt_analyzer.py --token -
+python jwt_analyzer.py --token-file t.txt --wordlist secrets.txt --verify-key jwks.json
 ```
 
-## Risks & False Positives
-- A token using HS256 isn't necessarily vulnerable — it depends on key management
-- "Sensitive data" detection may flag non-sensitive fields with similar patterns
-- Expired tokens may be intentionally expired (not a current vulnerability)
+## How detection works
+- Follows RFC 8725 (JWT BCP) recommendations.
+
+## Output and exit codes
+Human-readable report on stdout; `--output-json` where listed in `--help`. Exit codes: `1` on CRITICAL findings, `2` unparseable token.
+
+## What changed in v2
+- JWE, kid injection, psychic signatures, weak-secret cracking, key verification.
 
 ## Limitations
-- Cannot verify signatures without the secret/public key
-- Does not test actual exploitation (doesn't send forged tokens to servers)
-- Custom claim validation logic is application-specific
+- Does not send forged tokens to servers (detection over exploitation).
 
-## Interview Talking Points
-- "The alg=none attack works because some libraries trust the token's own algorithm claim"
-- "HS/RS confusion exploits libraries that use the public key as HMAC secret"
-- "jku injection lets attackers point verification to their own key server"
-- "I always check nbf (not-before) because premature token use indicates replay"
+## References
+- [RFC 8725 JWT BCP](https://www.rfc-editor.org/rfc/rfc8725)
+
+---
+Part of the [Security Tools Portfolio](../README.md). Run the test suite with `python -m pytest tests`.

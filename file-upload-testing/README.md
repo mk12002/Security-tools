@@ -1,55 +1,41 @@
 # File Upload Vulnerability Tester
 
-## Problem Statement
-Unrestricted file upload (OWASP A04) can lead to remote code execution if attackers upload web shells. Upload filters often check only one signal (extension OR MIME type), which is trivially bypassed.
+> `file-upload-testing/upload_tester.py` - Updated in v2
 
-## Threat Model
-- **Attacker**: Web attacker with access to a file upload form
-- **Techniques**: Dual extensions, MIME mismatch, polyglot files, .htaccess upload
-- **Goal**: Upload executable code (web shell) and gain server-side code execution
+## Problem
+Unrestricted file upload leads to web shells, stored XSS, path traversal and malware hosting.
 
-## What the Tool Does
-Submits 12 attack test cases against an upload endpoint:
-1. Baseline (normal upload)
-2. Dual extension (.jpg.php)
-3. Alternative PHP extension (.phtml)
-4. Null-byte injection (%00)
-5. Case variation (.PhP)
-6. MIME mismatch (image filename + PHP content-type)
-7. Reverse mismatch (.php filename + image MIME)
-8. Polyglot (valid JPEG magic bytes + embedded PHP)
-9. .htaccess upload (reconfigures Apache)
-10. SVG with XSS (stored XSS via inline JavaScript)
-11. JSP extension (Java servers)
-12. Long filename (truncation attack)
+## Threat model
+Attacker bypasses extension/MIME checks to upload executable or active content that the server later serves or runs.
 
-Then analyzes responses for acceptance signals.
+## What it does
+- 30 vectors: double extensions, case tricks, null byte, `.phar/.php5/.pht`, GIF polyglot, trailing dot/space, NTFS `::$DATA`, IIS semicolon, `.aspx`, `web.config`, `.shtml`, HTML/SVG XSS, path traversal names, EICAR, RTLO filename
+- **Benign marker payloads**: PHP/JSP/ASPX that only compute `1337*7331`; execution is proven if `9801547` appears
+- Stored-URL extraction from responses and `--retrieve-base` retrieval to check whether content is served/executed
+- Random multipart boundaries, `--delay`, CRITICAL counting, exit code
 
-## Detection Logic
-- Send multipart upload with crafted filename + content-type
-- Check HTTP status (2xx = likely accepted)
-- Scan response body for success/rejection keywords
-- Assign severity based on what was accepted (PHP shell = HIGH, SVG XSS = MED)
-
-## Example Usage
+## Usage
 ```bash
-python upload_tester.py --url https://target/upload --file photo.jpg
-python upload_tester.py --url https://target/upload --file photo.jpg --cookie "session=abc" --output-json report.json
+python upload_tester.py --url https://app/upload --field file --cookie "sid=..."
+python upload_tester.py --url https://app/upload --retrieve-base https://app/uploads/
 python upload_tester.py --generate-sample
 ```
 
-## Risks & False Positives
-- HTTP 200 doesn't always mean file was stored (some apps return 200 with error in body)
-- Cannot confirm execution without browsing the uploaded URL
-- Some test cases may trigger WAF alerts
+## How detection works
+- Acceptance alone is LOW/MEDIUM; retrieval showing the marker computed (or HTML served inline) is CRITICAL.
+
+## Output and exit codes
+Human-readable report on stdout; `--output-json` where listed in `--help`. Exit codes: `1` on HIGH/CRITICAL findings.
+
+## What changed in v2
+- Added marker-based execution proof, retrieval, 18 new vectors, safe filename printing.
 
 ## Limitations
-- Cannot verify server-side execution
-- Auth-protected endpoints require --cookie or --header
-- Doesn't test content-length limits or chunked upload bypasses
+- Only test systems you are authorised to test; uploaded markers may need manual cleanup.
+- Async/virus-scanned pipelines may hide results.
 
-## Interview Talking Points
-- "Polyglot files pass magic-byte validation but still contain executable code"
-- ".htaccess upload is devastating because it can make ANY extension executable"
-- "Defense requires layered checks: extension allowlist + magic bytes + re-encoding + storage isolation"
-- "I test 12 vectors because real filters often block one technique but miss others"
+## References
+- [OWASP File Upload Cheat Sheet](https://cheatsheetseries.owasp.org/cheatsheets/File_Upload_Cheat_Sheet.html)
+
+---
+Part of the [Security Tools Portfolio](../README.md). Run the test suite with `python -m pytest tests`.

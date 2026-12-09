@@ -46,6 +46,8 @@ Limitations:
 from __future__ import annotations
 
 import argparse
+import sys
+import re
 import json
 import os
 import ssl
@@ -54,7 +56,7 @@ import urllib.parse
 import urllib.request
 from dataclasses import dataclass, asdict, field
 from http.cookies import SimpleCookie
-from typing import Dict, List, Optional
+from typing import Tuple, Dict, List, Optional
 
 
 # ---------------------------------------------------------------------------
@@ -72,6 +74,7 @@ class Hop:
     response_headers: Dict[str, str]
     response_cookies: Dict[str, str]
     cookie_changes: List[str]
+    body_redirect: str = ""
 
 
 @dataclass
@@ -129,6 +132,42 @@ def _cookie_header(jar: Dict[str, str]) -> str:
     return "; ".join(f"{k}={v}" for k, v in jar.items())
 
 
+class ScopedJar:
+    """Minimal RFC 6265 cookie jar. Why: v1 kept ONE global dict and sent every
+    cookie (including the user's --cookie) to every host in the redirect chain,
+    leaking sessions to third-party domains exactly like a broken client would."""
+
+    def __init__(self) -> None:
+        self.items: List[Dict[str, object]] = []
+
+    def set(self, raw: str, req_url: str) -> Tuple[str, str]:
+        parts = [p.strip() for p in raw.split(";")]
+        name, _, value = parts[0].partition("=")
+        host = (urllib.parse.urlsplit(req_url).hostname or "").lower()
+        attrs = {p.split("=", 1)[0].lower(): (p.split("=", 1)[1] if "=" in p else "") for p in parts[1:]}
+        dom = attrs.get("domain", "").lstrip(".").lower()
+        if dom and not (host == dom or host.endswith("." + dom)):
+            return name.strip(), "(rejected: Domain does not match host)"
+        expired = attrs.get("max-age", "").strip() in ("0",) or value.strip() in ("", "deleted")
+        self.items = [c for c in self.items if not (c["name"] == name.strip() and c["domain"] == (dom or host))]
+        if not expired:
+            self.items.append({"name": name.strip(), "value": value.strip(), "domain": dom or host,
+                               "host_only": not dom, "secure": "secure" in attrs,
+                               "path": attrs.get("path", "/") or "/"})
+        return name.strip(), value.strip()
+
+    def header_for(self, url: str) -> Dict[str, str]:
+        u = urllib.parse.urlsplit(url)
+        host, path = (u.hostname or "").lower(), u.path or "/"
+        out = {}
+        for c in self.items:
+            dom = str(c["domain"])
+            ok_host = host == dom if c["host_only"] else (host == dom or host.endswith("." + dom))
+            if ok_host and path.startswith(str(c["path"])) and (u.scheme == "https" or not c["secure"]):
+                out[str(c["name"])] = str(c["value"])
+        return out
+
+
 # ---------------------------------------------------------------------------
 # Custom redirect handler that does NOT auto-follow
 # ---------------------------------------------------------------------------
@@ -158,14 +197,15 @@ def trace_flow(
     """
     hops: List[Hop] = []
     current_url = url
-    cookie_jar: Dict[str, str] = {}
+    jar = ScopedJar()
+    origin = urllib.parse.urlsplit(url)
+    origin_key = (origin.scheme, origin.hostname, origin.port)
 
-    # Seed cookie jar from --cookie argument
+    # Seed jar from --cookie: host-only cookies for the START host only
     if cookie:
         for part in cookie.split(";"):
             if "=" in part:
-                k, v = part.split("=", 1)
-                cookie_jar[k.strip()] = v.strip()
+                jar.set(part.strip(), url)
 
     ctx = ssl.create_default_context()
     if insecure:
@@ -177,17 +217,20 @@ def trace_flow(
         urllib.request.HTTPSHandler(context=ctx),
     )
 
-    previous_cookies: Dict[str, str] = dict(cookie_jar)
-
     for i in range(1, max_hops + 1):
         req = urllib.request.Request(current_url, method="GET")
         req.add_header("User-Agent", "Mozilla/5.0 (HttpFlowVisualizer/2.0)")
+        cur = urllib.parse.urlsplit(current_url)
+        same_origin = (cur.scheme, cur.hostname, cur.port) == origin_key
         for k, v in extra_headers.items():
-            req.add_header(k, v)
+            # Why: like browsers/curl, never forward credentials to another origin.
+            if same_origin or k.lower() not in ("authorization", "proxy-authorization", "cookie", "x-api-key"):
+                req.add_header(k, v)
 
-        # Attach cookies
-        if cookie_jar:
-            req.add_header("Cookie", _cookie_header(cookie_jar))
+        # Attach only cookies in scope for this URL
+        sendable = jar.header_for(current_url)
+        if sendable:
+            req.add_header("Cookie", _cookie_header(sendable))
 
         try:
             resp = opener.open(req, timeout=10)
@@ -197,22 +240,30 @@ def trace_flow(
         status = resp.code if hasattr(resp, "code") else resp.status
         reason = resp.reason if hasattr(resp, "reason") else ""
         resp_headers = {k: v for k, v in resp.headers.items()}
+        previous_cookies = sendable
 
-        # Parse cookies from response
-        response_cookies = _parse_set_cookies(resp_headers)
-        cookie_jar.update(response_cookies)
-
-        # Detect cookie changes
+        # Parse EVERY Set-Cookie header (v1 collapsed duplicates into one)
+        response_cookies: Dict[str, str] = {}
         changes: List[str] = []
-        for k, v in response_cookies.items():
-            if k not in previous_cookies:
-                changes.append(f"+{k}={v[:20]}")
-            elif previous_cookies[k] != v:
-                changes.append(f"~{k} (changed)")
-        # Detect removed cookies (Set-Cookie with Max-Age=0 or empty value)
-        for k, v in response_cookies.items():
-            if v == "" or v == "deleted":
-                changes.append(f"-{k} (removed)")
+        for raw in resp.headers.get_all("Set-Cookie") or []:
+            name, val = jar.set(raw, current_url)
+            response_cookies[name] = val
+            if val in ("", "deleted") or "max-age=0" in raw.lower():
+                changes.append(f"-{name} (removed)")
+            elif name not in previous_cookies:
+                changes.append(f"+{name}={val[:20]}")
+            elif previous_cookies[name] != val:
+                changes.append(f"~{name} (changed)")
+        body_redirect = ""
+        if status == 200:
+            try:
+                body = resp.read(65536).decode("utf-8", "replace")
+                m = re.search(r'<meta[^>]+http-equiv=["\']?refresh["\']?[^>]+url=([^"\'>]+)', body, re.I) or \
+                    re.search(r'(?:window\.|document\.)?location(?:\.href)?\s*=\s*["\']([^"\']+)', body)
+                if m:
+                    body_redirect = m.group(1).strip()
+            except (OSError, ValueError):
+                pass
 
         hop = Hop(
             index=i,
@@ -225,9 +276,9 @@ def trace_flow(
             response_headers=resp_headers,
             response_cookies=response_cookies,
             cookie_changes=changes,
+            body_redirect=body_redirect,
         )
         hops.append(hop)
-        previous_cookies = dict(cookie_jar)
 
         # Follow redirect?
         location = resp_headers.get("Location", resp_headers.get("location", ""))
@@ -302,6 +353,35 @@ def analyze_flow(hops: List[Hop]) -> List[FlowFinding]:
                     evidence="No Strict-Transport-Security header; browser may allow HTTP fallback",
                 ))
 
+    # OAuth / token-in-URL checks (RFC 9700, OAuth 2.0 Security BCP)
+    for hop in hops:
+        for where, u in (("request", hop.request_url), ("Location", hop.response_headers.get("Location", ""))):
+            if not u:
+                continue
+            parts = urllib.parse.urlsplit(u)
+            q = urllib.parse.parse_qs(parts.query)
+            frag = urllib.parse.parse_qs(parts.fragment)
+            for tok in ("access_token", "id_token", "refresh_token", "token", "api_key", "apikey", "session", "jwt"):
+                if tok in q or tok in frag:
+                    findings.append(FlowFinding("HIGH" if tok in q else "MED", f"Credential '{tok}' in URL",
+                                                hop.index, f"{where}: tokens in URLs leak via logs, Referer and history"))
+            if "response_type" in q and "client_id" in q:
+                rt = q["response_type"][0]
+                if "token" in rt.split():
+                    findings.append(FlowFinding("MED", "OAuth implicit flow (response_type=token)", hop.index,
+                                                "Deprecated by RFC 9700; use authorization code + PKCE"))
+                if "state" not in q:
+                    findings.append(FlowFinding("MED", "OAuth request without state", hop.index,
+                                                "No CSRF protection on the authorization response"))
+                if "code" in rt.split() and "code_challenge" not in q:
+                    findings.append(FlowFinding("MED", "OAuth code flow without PKCE", hop.index,
+                                                "Authorization code interception possible (RFC 7636 / RFC 9700)"))
+                elif q.get("code_challenge_method", ["S256"])[0].lower() == "plain":
+                    findings.append(FlowFinding("LOW", "PKCE with method=plain", hop.index, "Use S256"))
+        if hop.body_redirect:
+            findings.append(FlowFinding("LOW", "Client-side redirect in body", hop.index,
+                                        f"meta refresh / JS location -> {hop.body_redirect[:80]} (not followed)"))
+
     # Long redirect chain
     if len(hops) >= 4:
         findings.append(FlowFinding(
@@ -364,7 +444,7 @@ def print_flow(hops: List[Hop], findings: List[FlowFinding], color: bool) -> Non
         # Cookie changes
         if hop.cookie_changes:
             for change in hop.cookie_changes:
-                print(_c(f"    Cookie Δ: {change}", "yellow", color))
+                print(_c(f"    Cookie delta : {change}", "yellow", color))
 
         # Auth headers
         for k, v in hop.request_headers.items():
@@ -390,7 +470,7 @@ def print_flow(hops: List[Hop], findings: List[FlowFinding], color: bool) -> Non
     print("  - Session fixation: watch for session cookies set BEFORE login completes")
     print()
     print("Limitations:")
-    print("  - No JavaScript-based redirect detection")
+    print("  - JS/meta-refresh redirects are detected but not followed")
     print("  - Cookie parsing may miss complex Set-Cookie values")
     print("  - Cannot inspect encrypted TLS handshake details")
 
@@ -398,6 +478,42 @@ def print_flow(hops: List[Hop], findings: List[FlowFinding], color: bool) -> Non
 # ---------------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------------
+
+OPEN_REDIRECT_PAYLOADS = ["https://evil.example/", "//evil.example/", "/\\evil.example/", "\\\\evil.example",
+                          "https:evil.example", "https://evil.example%2f@{host}/", "https://{host}.evil.example/",
+                          "https://{host}@evil.example/", "/%09/evil.example", "javascript:alert(1)//"]
+
+
+def test_open_redirect(url: str, param: str, insecure: bool) -> List[Tuple[str, str, bool]]:
+    """Inject redirect targets into PARAM and inspect the Location header
+    (no redirect is followed). Vulnerable = browser would land on evil.example."""
+    ctx = ssl.create_default_context()
+    if insecure:
+        ctx.check_hostname, ctx.verify_mode = False, ssl.CERT_NONE
+    opener = urllib.request.build_opener(NoRedirectHandler(), urllib.request.HTTPSHandler(context=ctx))
+    u = urllib.parse.urlsplit(url)
+    host = u.hostname or ""
+    out = []
+    for tpl in OPEN_REDIRECT_PAYLOADS:
+        payload = tpl.replace("{host}", host)
+        q = dict(urllib.parse.parse_qsl(u.query))
+        q[param] = payload
+        target = urllib.parse.urlunsplit(u._replace(query=urllib.parse.urlencode(q)))
+        try:
+            resp = opener.open(urllib.request.Request(target), timeout=10)
+        except urllib.error.HTTPError as e:
+            resp = e
+        except (urllib.error.URLError, OSError):
+            continue
+        loc = resp.headers.get("Location", "") or ""
+        # Resolve like a browser would (backslashes normalised to slashes)
+        resolved = urllib.parse.urljoin(url, loc.replace("\\", "/")).lower()
+        dest = urllib.parse.urlsplit(resolved).hostname or ""
+        vuln = bool(loc) and (dest == "evil.example" or dest.endswith(".evil.example")
+                              or loc.lower().startswith("javascript:"))
+        out.append((payload, loc or f"(HTTP {resp.code}, no Location)", vuln))
+    return out
+
 
 def main() -> None:
     parser = argparse.ArgumentParser(
@@ -412,6 +528,8 @@ def main() -> None:
     parser.add_argument("--color", action="store_true", help="Colorized terminal output")
     parser.add_argument("--output-json", help="Write JSON report to file")
     parser.add_argument("--generate-sample", action="store_true", help="Show sample test URLs")
+    parser.add_argument("--test-open-redirect", metavar="PARAM",
+                        help="Probe PARAM in --url for open redirects (e.g. next, returnUrl)")
 
     args = parser.parse_args()
 
@@ -427,6 +545,17 @@ def main() -> None:
         if ":" in h:
             k, v = h.split(":", 1)
             extra_headers[k.strip()] = v.strip()
+
+    if args.test_open_redirect:
+        hits = test_open_redirect(args.url, args.test_open_redirect, args.insecure)
+        print(f"=== Open redirect test: parameter '{args.test_open_redirect}' ===")
+        for payload, loc, vuln in hits:
+            print(f"  [{'VULNERABLE' if vuln else 'ok'}] {payload:<40} -> Location: {loc[:70]}")
+        if any(v for _, _, v in hits):
+            print()
+            print("  Fix: only allow relative paths starting with a single '/' (not '//' or '/' + backslash),")
+            print("  or map redirect targets to an allow-list of IDs.")
+        sys.exit(1 if any(v for _, _, v in hits) else 0)
 
     hops = trace_flow(args.url, args.follow, args.cookie, extra_headers, args.insecure)
     findings = analyze_flow(hops)
